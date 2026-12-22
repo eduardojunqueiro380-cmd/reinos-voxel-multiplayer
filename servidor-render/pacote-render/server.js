@@ -70,7 +70,7 @@ function salvar() {
     if (!err) fs.rename(tmp, SAVE_FILE, fim); else fim();
   });
 }
-setInterval(salvar, 15000);
+setInterval(() => salvar(), 15000); /* chama a versao atual (com mercado/autoridade), nao a original */
 
 const clientes = new Map();        // socket -> jogador
 const porNome = new Map();         // nome minúsculo -> jogador online
@@ -349,10 +349,14 @@ function diretorSpawn(dt) {
   }
 }
 function garantirChefoes() {
+  // chefao so aparece quando ha jogador perto do nivel dele online
+  // (GROTH Nv.120 nao assusta nivel 1); quem ja esta na arena fica
+  const js = jogadoresOnline();
+  const nivelMax = js.reduce((m, j) => Math.max(m, j.level || 1), 0);
   ZONAS_SRV.forEach((zn, zi) => {
     let existe = false;
     for (const e of inimigos.values()) if (e.boss && e.bossZone === zi) existe = true;
-    if (!existe && Date.now() >= chefaoRespawn[zi]) {
+    if (!existe && nivelMax >= zn.bossLevel - 25 && Date.now() >= chefaoRespawn[zi]) {
       criarInimigo(zn.bossType, zn.bossHome[0], zn.bossHome[1],
         { region: zi, level: zn.bossLevel, boss: true, bossZone: zi, name: zn.bossName });
     }
@@ -398,7 +402,8 @@ function simularMundo(dt) {
     }
     const alvoSeguro = alvo && Math.hypot(alvo.x - SAFE.x, alvo.z - SAFE.z) < SAFE.r;
     const dCasa = Math.hypot(e.x - e.homeX, e.z - e.homeZ);
-    if (!e.aggro && alvo && !alvoSeguro && dAlvo < (e.boss ? 24 : SPAWN_SRV.aggro)) {
+    if (!e.aggro && alvo && !alvoSeguro && dAlvo < (e.boss ? 24 : SPAWN_SRV.aggro) &&
+        !(e.boss && alvo.level < e.level - 40)) { /* chefao ignora quem esta muito abaixo do nivel dele */
       if (e.boss || (perseguidores[alvo.id] || 0) < SPAWN_SRV.perseguidores) {
         e.aggro = true; e.alvoId = alvo.id; e.chaseT = 0;
         perseguidores[alvo.id] = (perseguidores[alvo.id] || 0) + 1;
@@ -447,17 +452,51 @@ function simularMundo(dt) {
     if (!e.boss && !e.evento && dAlvo > 75) inimigos.delete(e.id);
   }
 }
-function acertarInimigo(eu, d) {
+/* dano autoritativo: cliente manda o TIPO do golpe (intencao), o
+   servidor rola o numero. dmg declarado e ignorado. Recarga por tipo
+   com janela de area (o mesmo cast acerta varios alvos em 350ms). */
+const CLASS_DMG_SRV = { guerreiro: 20, patrulheiro: 15, duelista: 11.5, mago: 22, necromante: 19, arcano: 16 };
+const CLASS_RATE_SRV = { guerreiro: .48, patrulheiro: .36, duelista: .24, mago: .58, necromante: .52, arcano: .4 };
+const GOLPE_SRV = {
+  basic:    { multMax: 1.35, cd: 0 },     // cd = ritmo da classe
+  finisher: { multMax: 2.7,  cd: 0 },
+  skill:    { multMax: 3.7,  cd: 2200 },
+  skill2:   { multMax: 3.7,  cd: 2200 },
+  ult:      { multMax: 2.6,  cd: 6000 },
+  charge:   { multMax: 4.1,  cd: 900 },
+  pet:      { multMax: 1.6,  cd: 650 }
+};
+function danoServidor(eu, d) {
   const agora = Date.now();
-  if (agora - (eu.ultimoHit || 0) < 70) return;                    // teto ~14 golpes/s
-  eu.ultimoHit = agora;
+  const kind = GOLPE_SRV[d.kind] ? d.kind : 'basic';
+  const def = GOLPE_SRV[kind];
+  const rate = CLASS_RATE_SRV[eu.cls] || .45;
+  const cd = def.cd || (kind === 'finisher' ? rate * 1900 : rate * 720);
+  eu.golpes = eu.golpes || {};
+  const ultimo = eu.golpes[kind] || 0;
+  const mesmaArea = agora - ultimo < 350 && (kind === 'skill' || kind === 'skill2' || kind === 'ult' || kind === 'charge' || kind === 'finisher');
+  if (!mesmaArea && agora - ultimo < cd) return 0; // golpe rapido demais p/ o tipo: recusado
+  if (!mesmaArea) eu.golpes[kind] = agora;
+  // teto global de golpes (anti-flood), sem punir area legitima
+  eu.janelaGolpes = (eu.janelaGolpes || []).filter(t => agora - t < 1000);
+  if (eu.janelaGolpes.length >= 42) return 0;
+  eu.janelaGolpes.push(agora);
+  const nivel = eu.level || 1;
+  const nivelMul = Math.pow(1.03, Math.min(nivel, 100) - 1) * Math.pow(1.0008, Math.max(0, nivel - 100));
+  const gearMul = 1 + Math.min(1.6, eu.equipDmg || 0) + Math.min(1.2, (eu.forca || 0) * .025) + .18; // talentos/buffs: folga
+  const mult = clamp(+d.mul || 1, .25, def.multMax);
+  let dmg = (CLASS_DMG_SRV[eu.cls] || 16) * nivelMul * gearMul * mult * (0.9 + Math.random() * 0.22);
+  if (Math.random() < .16) dmg *= 1.9; // critico rolado no servidor
+  return Math.max(1, Math.round(dmg));
+}
+function acertarInimigo(eu, d) {
   const e = inimigos.get(String(d.id || ''));
   if (!e) return;
   if (e.inst && eu.partyId !== e.inst) return; // monstro de masmorra de outro grupo
   if (Math.hypot(e.x - eu.x, e.z - eu.z) > 17) return;            // longe demais: nao acerta
   if (Math.hypot(eu.x - SAFE.x, eu.z - SAFE.z) < SAFE.r) return;  // vila segura: sem combate
-  const teto = 1500 + eu.level * 350;
-  let dmg = clamp(Math.round(+d.dmg) || 0, 0, teto);
+  const agora = Date.now();
+  let dmg = danoServidor(eu, d); // d.dmg declarado NUNCA entra
   if (dmg <= 0) return;
   // mecanica de chefao: escudo enquanto houver lacaios vivos por perto
   if (e.boss) {
@@ -477,16 +516,21 @@ function acertarInimigo(eu, d) {
   broadcast('event', { kind: 'enemy_died', id: e.id, killerId: eu.id, killerName: eu.name,
     name: e.name, type: e.type, level: e.level, region: e.region, boss: e.boss ? 1 : 0, elite: e.elite ? 1 : 0,
     xp: e.xp, gold: ouro, x: +e.x.toFixed(1), z: +e.z.toFixed(1) });
-  // grupo divide XP (50% p/ cada aliado perto)
+  // grupo divide XP (50% p/ cada aliado perto) — XP autoritativo tambem
   if (eu.partyId) {
     for (const j of grupos.get(eu.partyId) || []) {
       if (j !== eu && Math.hypot(j.x - e.x, j.z - e.z) < 45) {
+        authGanharXp(j, Math.round(e.xp * 0.5));
         enviar(j.socket, 'event', { kind: 'xp_share', xp: Math.round(e.xp * 0.5), from: eu.name });
       }
     }
   }
-  const st = statsRank[eu.id] || {};
-  registrarStats(eu, { kills: (st.kills || 0) + 1, bosses: (st.bosses || 0) + (e.boss ? 1 : 0) });
+  // abate/XP/ouro decididos aqui (nunca pelo cliente)
+  const a = authDe(eu);
+  a.kills++; if (e.boss) a.bosses++;
+  a.ouro = clamp(a.ouro + ouro, 0, 999999999);
+  authGanharXp(eu, e.xp);
+  registrarStats(eu, {});
   pontosTemporada(eu, 1, e.boss ? 1 : 0);
   if (eu.guild) { const g = guildaExtra(eu.guild); g.quest.kills++; }
   if (e.semanal && e.participantes) {
@@ -579,17 +623,121 @@ function nuvemPegar(eu) {
   if (!n) return enviar(eu.socket, 'error', { message: 'Nenhum save na nuvem ainda. Toque ENVIAR SAVE P/ NUVEM.' });
   enviar(eu.socket, 'cloud_save', { save: n.save, savedAt: n.savedAt, level: n.level, cls: n.cls });
 }
+/* =====================================================================
+   SERVIDOR AUTORITATIVO (2026-12-22): nivel, XP, abates, ouro e dano
+   sao calculados/validados AQUI. O cliente manda intencao (tipo de
+   golpe, alvo) e o servidor decide o numero. Valores declarados pelo
+   cliente (level/kills/dmg/ouro) nao entram direto:
+   - nivel/XP/abates/ouro online nascem de eventos do servidor
+     (monstro morto aqui, XP/ouro calculados aqui);
+   - migracao: quem ja tinha personagem salvo no servidor mantem o
+     nivel que o SERVIDOR ja conhecia; personagem novo comeca Nv.1
+     online e o progresso solo sincroniza com teto (+10 na hora e
+     +30/dia) — declarar Nv.1000 nao vira Nv.1000;
+   - ouro p/ depositar no mercado sai do saldo ganho online (semeado
+     uma vez na migracao, com teto por nivel);
+   - dano e rolado no servidor (classe+nivel+equipamento validado+
+     tipo de golpe+recarga); dmg declarado e ignorado.
+   Limite honesto: o jogo solo continua local (save no aparelho); o
+   que o servidor garante e tudo que vale online/ranking/mercado.
+   ===================================================================== */
+function xpNeedSrv(level) {
+  const lv = Math.min(level, 999);
+  if (lv <= 100) return Math.round(55 * Math.pow(lv, 1.5) + 35 * lv);
+  return Math.round((55 * Math.pow(100, 1.5) + 3500) * Math.pow(lv / 100, 1.32));
+}
+function authDe(eu) {
+  let a = autoridade[eu.id];
+  if (!a || typeof a !== 'object') {
+    a = autoridade[eu.id] = { level: 1, xp: 0, kills: 0, bosses: 0, ouro: 0,
+      ultimoSync: Date.now(), criadoEm: Date.now() };
+  }
+  a.level = clamp(Math.floor(+a.level) || 1, 1, 1000);
+  a.xp = Math.max(0, Math.floor(+a.xp) || 0);
+  a.kills = Math.max(0, Math.floor(+a.kills) || 0);
+  a.bosses = Math.max(0, Math.floor(+a.bosses) || 0);
+  a.ouro = clamp(Math.floor(+a.ouro) || 0, 0, 999999999);
+  return a;
+}
+function authSemear(eu, salvo, ch) {
+  const existia = !!autoridade[eu.id];
+  const a = authDe(eu);
+  if (!existia) {
+    // migracao uma unica vez: nivel que o servidor ja conhecia (salvo)
+    // ou Nv.1 p/ personagem novo; abates/chefões do ranking antigo;
+    // ouro semeado com teto por nivel (nao e o valor declarado cru)
+    const st = statsRank[eu.id] || {};
+    a.level = clamp(Math.floor(+(salvo && salvo.level)) || 1, 1, 1000);
+    a.kills = Math.max(0, Math.floor(+st.kills) || 0);
+    a.bosses = Math.max(0, Math.floor(+st.bosses) || 0);
+    const ouroDeclarado = clamp(Math.floor(+(ch && ch.gold)) || 0, 0, 999999999);
+    a.ouro = Math.min(ouroDeclarado, 2000 + a.level * 1500);
+    a.ultimoSync = Date.now() - 24 * 3600 * 1000; // 1a sincronizacao solo tem o credito do dia
+  }
+  authSincronizarNivel(eu, ch && ch.level);
+  eu.level = a.level;
+  return a;
+}
+function authSincronizarNivel(eu, nivelDeclarado) {
+  // progresso solo entra com teto: +10 imediato e +30 por dia decorrido
+  const a = authDe(eu);
+  const declarado = clamp(Math.floor(+nivelDeclarado) || 0, 0, 1000);
+  if (declarado <= a.level) { eu.level = a.level; return a.level; }
+  const dias = Math.max(0, (Date.now() - (a.ultimoSync || Date.now())) / 86400000);
+  const teto = a.level + 10 + Math.floor(dias * 30);
+  const novo = Math.min(declarado, teto, 1000);
+  if (novo > a.level) {
+    a.level = novo; a.xp = 0; a.ultimoSync = Date.now();
+    eu.level = a.level;
+    registrarStats(eu, {});
+    salvar();
+  }
+  return a.level;
+}
+function authGanharXp(eu, xp) {
+  const a = authDe(eu);
+  if (a.level >= 1000) return;
+  a.xp += Math.max(0, Math.round(+xp) || 0);
+  let subiu = false;
+  while (a.level < 1000 && a.xp >= xpNeedSrv(a.level)) {
+    a.xp -= xpNeedSrv(a.level); a.level++; subiu = true;
+  }
+  if (a.level >= 1000) a.xp = 0;
+  eu.level = a.level;
+  if (subiu) registrarStats(eu, {});
+}
+function authEquipamento(eu, ch) {
+  // snapshot de equipamento validado item a item (mesma regra do
+  // mercado); serve p/ dano/poder do servidor, nunca o valor cru
+  eu.equipDmg = 0; eu.equipPower = 0; eu.equipHp = 0;
+  const lista = Array.isArray(ch && ch.equip) ? ch.equip.slice(0, 4) : [];
+  const slots = new Set();
+  for (const bruto of lista) {
+    const item = (typeof mktValidarItem === 'function') ? mktValidarItem(bruto, eu.level) : null;
+    if (!item || slots.has(item.slot)) continue;
+    slots.add(item.slot);
+    eu.equipDmg += Math.min(0.6, item.stats.dmg || 0);
+    eu.equipHp += Math.min(2500, item.stats.hp || 0);
+    eu.equipPower += item.power;
+  }
+  const forcaMax = 3 * Math.max(0, eu.level - 1) + 30;
+  eu.forca = clamp(Math.floor(+(ch && ch.forca)) || 0, 0, forcaMax);
+}
 function registrarStats(eu, d) {
+  // nivel/abates/chefões: SO do servidor (autoridade). Do cliente so
+  // entram torre/masmorras/poder, com teto de plausibilidade por nivel.
   const atual = statsRank[eu.id] || {};
+  const a = authDe(eu);
   const num = (v, max, padrao) => Number.isFinite(+v) ? clamp(Math.floor(+v), 0, max) : (padrao || 0);
+  const poderServidor = a.level * 10 + (eu.equipPower || 0);
   statsRank[eu.id] = {
     name: eu.name, cls: eu.cls,
-    level: Math.max(atual.level || 0, num(d.level, 1000, eu.level)),
-    kills: Math.max(atual.kills || 0, num(d.kills, 10000000, atual.kills)),
-    bosses: Math.max(atual.bosses || 0, num(d.bosses, 100000, atual.bosses)),
-    tower: Math.max(atual.tower || 0, num(d.tower, 100000, atual.tower)),
-    dungeons: Math.max(atual.dungeons || 0, num(d.dungeons, 100000, atual.dungeons)),
-    power: Math.max(atual.power || 0, num(d.power, 1000000, atual.power)),
+    level: a.level,
+    kills: a.kills,
+    bosses: a.bosses,
+    tower: Math.max(atual.tower || 0, num(d.tower, 20 + a.level, atual.tower)),
+    dungeons: Math.max(atual.dungeons || 0, num(d.dungeons, Math.max(50, a.kills), atual.dungeons)),
+    power: Math.max(poderServidor, Math.min(num(d.power, 1000000, atual.power), poderServidor + a.level * 25 + 500)),
     updatedAt: Date.now()
   };
   if (eu.level >= 5 && eu.convidadoPor) conviteRecompensa(eu);
@@ -645,6 +793,7 @@ let telemetria = {};      // kind:region -> contador (so agregados, sem id)
 let nuvemVersoes = {};    // chave -> [{save,savedAt,level,cls}] (max 5)
 let mercado = { anuncios: {}, carteiras: {}, seq: 0 }; // mercado entre jogadores (autoritativo)
 let amigos = {};          // charId -> [{id,name,at}] lista de amigos persistente
+let autoridade = {};      // charId -> {level,xp,kills,bosses,ouro,ultimoSync,criadoEm} (servidor decide)
 try {
   const bruto2 = JSON.parse(fs.readFileSync(SAVE_FILE, 'utf8')) || {};
   if (bruto2.__v2) {
@@ -657,6 +806,7 @@ try {
       anuncios: bruto2.mercado.anuncios || {}, carteiras: bruto2.mercado.carteiras || {},
       seq: Math.floor(+bruto2.mercado.seq) || 0 };
     if (bruto2.amigos && typeof bruto2.amigos === 'object') amigos = bruto2.amigos;
+    if (bruto2.autoridade && typeof bruto2.autoridade === 'object') autoridade = bruto2.autoridade;
   }
 } catch {}
 const _salvarProPrev = salvar;
@@ -666,7 +816,7 @@ salvar = function () {
   salvando = true;
   const tmp = SAVE_FILE + '.tmp';
   fs.writeFile(tmp, JSON.stringify({ __v2: 1, chars: salvos, contas, nuvem, stats: statsRank,
-    guildasExtra, temporada, convitesAmigo, telemetria, nuvemVersoes, mercado, amigos }), (err) => {
+    guildasExtra, temporada, convitesAmigo, telemetria, nuvemVersoes, mercado, amigos, autoridade }), (err) => {
     const fim = () => { salvando = false; if (salvarPendente) { salvarPendente = false; salvar(); } };
     if (!err) fs.rename(tmp, SAVE_FILE, fim); else fim();
   });
@@ -759,8 +909,10 @@ function pvpAcertar(eu, d) {
   for (const j of clientes.values()) if (j.id === eu.pvp.oppId) outro = j;
   if (!outro || !outro.pvp) { pvpEncerrar(eu, eu); return; }
   if (Math.hypot(outro.x - eu.x, outro.z - eu.z) > 14) return;
-  const dmg = clamp(Math.round(+d.dmg) || 0, 0, 220); // HP igualado: teto justo
-  if (dmg <= 0) return;
+  // HP igualado: dano rolado no servidor, normalizado p/ a arena
+  const bruto = danoServidor(eu, d);
+  if (bruto <= 0) return;
+  const dmg = clamp(Math.round(bruto / Math.max(1, Math.pow(1.03, Math.min(eu.level, 100) - 1)) * 2.2), 1, 220);
   outro.pvp.hp -= dmg;
   enviar(eu.socket, 'pvp', { kind: 'hp', myHp: Math.max(0, eu.pvp.hp), oppHp: Math.max(0, outro.pvp.hp), oppX: outro.x, oppZ: outro.z });
   enviar(outro.socket, 'pvp', { kind: 'hp', myHp: Math.max(0, outro.pvp.hp), oppHp: Math.max(0, eu.pvp.hp), oppX: eu.x, oppZ: eu.z });
@@ -838,8 +990,12 @@ function dungeonTick() {
     for (const e of inimigos.values()) if (e.inst === partyId) restantes++;
     if (restantes === 0) {
       if (inst.wave >= inst.total) {
-        for (const m of membros) enviar(m.socket, 'dungeon',
-          { kind: 'complete', gold: 300 + m.level * 20, gems: 8 });
+        for (const m of membros) {
+          const premio = 300 + m.level * 20;
+          const am = authDe(m); am.ouro = clamp(am.ouro + premio, 0, 999999999);
+          enviar(m.socket, 'dungeon', { kind: 'complete', gold: premio, gems: 8 });
+        }
+        salvar();
         masmorras.delete(partyId);
       } else { inst.wave++; dungeonOnda(partyId); }
     }
@@ -1067,7 +1223,7 @@ function mktEstado(eu, extra) {
     .sort((a, b) => b.at - a.at).slice(0, 80)
     .map(a => ({ id: a.id, seller: a.vendedorNome, sellerLevel: a.vendedorNivel,
       price: a.preco, at: a.at, mine: a.vendedorId === eu.id ? 1 : 0, item: a.item }));
-  return Object.assign({ wallet: cart.ouro, taxa: MKT_TAXA, listings: anuncios,
+  return Object.assign({ wallet: cart.ouro, serverGold: authDe(eu).ouro, taxa: MKT_TAXA, listings: anuncios,
     deliveries: cart.entregas.map(e => ({ id: e.id, kind: e.kind, from: e.from,
       at: e.at, item: e.item })) }, extra || {});
 }
@@ -1115,11 +1271,19 @@ function mercadoTratar(eu, tipo, d) {
     if (!Number.isFinite(valor) || valor < 1 || valor > 10000000)
       return falhar('Mercado: valor inválido (1 a 10.000.000 de ouro).');
     if (tipo === 'market_deposit') {
+      // deposito sai do ouro que o SERVIDOR viu voce ganhar online
+      const a = authDe(eu);
+      if (valor > a.ouro)
+        return falhar('Mercado: depósito recusado — seu saldo de ouro do servidor é ' + a.ouro +
+          ' (ouro ganho online). Cace monstros online p/ aumentar.');
       if (cart.ouro + valor > 999999999) return falhar('Mercado: carteira cheia.');
+      a.ouro -= valor;
       cart.ouro += valor;
     } else {
       if (cart.ouro < valor) return falhar('Mercado: carteira sem ouro suficiente (' + cart.ouro + ').');
       cart.ouro -= valor;
+      const a = authDe(eu);
+      a.ouro = clamp(a.ouro + valor, 0, 999999999);
     }
     if (opId) mktGravarOp(cart, opId, { ok: 1, kind: tipo, amount: valor });
     salvar(); mktEnviarEstado(eu, opId ? { opResults: { [opId]: cart.ops[opId] } } : {});
@@ -1422,12 +1586,15 @@ servidor.on('upgrade', (req, socket) => {
       const nomePedido = cleanName(d.name) || cleanName(ch.name) || 'Herói';
       eu.name = nomeUnico(nomePedido, charId);
       eu.cls = CLASS_SPEED[ch.cls] ? ch.cls : 'guerreiro';
-      // nivel real: hello sem nivel nao rebaixa quem ja tinha nivel salvo
-      eu.level = (ch.level != null && Number.isFinite(+ch.level) && +ch.level > 0)
-        ? clamp(Math.floor(+ch.level), 1, 1000)
-        : clamp(Math.floor(+(salvo && salvo.level)) || 1, 1, 1000);
-      eu.maxHp = clamp(Math.floor(+ch.maxHp) || 100, 1, 100000);
+      // nivel autoritativo: migracao/sincronizacao com teto (authSemear);
+      // declarar nivel alto no hello nao vira nivel alto online
+      authSemear(eu, salvo, ch);
+      authEquipamento(eu, ch);
+      const hpBaseCls = { guerreiro: 185, patrulheiro: 122, duelista: 132, mago: 112, necromante: 118, arcano: 126 }[eu.cls] || 130;
+      const maxHpTeto = Math.round((hpBaseCls + 8 * Math.max(0, eu.level - 1) + (eu.equipHp || 0) + 600) * 1.6);
+      eu.maxHp = clamp(Math.floor(+ch.maxHp) || hpBaseCls, 1, maxHpTeto);
       eu.hp = clamp(Math.floor(+ch.hp) || eu.maxHp, 0, eu.maxHp);
+      eu.hpCredito = eu.maxHp * .5;
       eu.angle = Number.isFinite(+ch.angle) ? +ch.angle : Math.PI;
       if (salvo && Number.isFinite(salvo.x)) { const mp = migrarPosAntiga(salvo.x, salvo.z); eu.x = clamp(mp[0], -WORLD, WORLD); eu.z = clamp(mp[1], -WORLD, WORLD); }
       else if (Number.isFinite(+ch.x)) { eu.x = clamp(+ch.x, -WORLD, WORLD); eu.z = clamp(+ch.z, -WORLD, WORLD); }
@@ -1453,12 +1620,13 @@ servidor.on('upgrade', (req, socket) => {
         tokenHash: (typeof d.token === 'string' && d.token.length >= 16)
           ? hashToken(d.token) : (salvo && salvo.tokenHash) || null
       };
-      registrarStats(eu, { level: eu.level, power: clamp(Math.floor(+ch.power) || 0, 0, 1000000) });
+      registrarStats(eu, { power: clamp(Math.floor(+ch.power) || 0, 0, 1000000) });
       salvar();
       clearTimeout(eu.helloTimer);
       enviar(socket, 'welcome', {
         sessionId: crypto.randomUUID(), playerId: eu.id, name: eu.name,
         level: eu.level, cls: eu.cls,
+        auth: { level: eu.level, kills: authDe(eu).kills, bosses: authDe(eu).bosses, serverGold: authDe(eu).ouro },
         partyId: eu.partyId, guild: eu.guild, x: eu.x, z: eu.z,
         shared: true, serverTime: Date.now(), nextEventAt: proximoEventoEm
       });
@@ -1496,12 +1664,24 @@ servidor.on('upgrade', (req, socket) => {
         eu.flags = { attack: !!d.attack, block: !!d.block, skill: !!d.skill, ult: !!d.ult, dash: !!d.dash, jump: !!d.jump, emote: !!d.emote };
         if (d.eq != null && Number.isFinite(+d.eq)) eu.eq = clamp(Math.floor(+d.eq), -1, 4);
         // null/ausente NAO vira 0/1: so atualiza com numero valido
-        if (d.maxHp != null && Number.isFinite(+d.maxHp) && +d.maxHp > 0) eu.maxHp = clamp(Math.floor(+d.maxHp), 1, 100000);
-        if (d.level != null && Number.isFinite(+d.level) && +d.level > 0) {
-          const novoNivel = clamp(Math.floor(+d.level), 1, 1000);
-          if (novoNivel !== eu.level) { eu.level = novoNivel; registrarStats(eu, { level: eu.level }); }
+        if (d.maxHp != null && Number.isFinite(+d.maxHp) && +d.maxHp > 0) {
+          const hpBaseCls = { guerreiro: 185, patrulheiro: 122, duelista: 132, mago: 112, necromante: 118, arcano: 126 }[eu.cls] || 130;
+          const teto = Math.round((hpBaseCls + 8 * Math.max(0, eu.level - 1) + (eu.equipHp || 0) + 600) * 1.6);
+          eu.maxHp = clamp(Math.floor(+d.maxHp), 1, teto);
         }
-        if (d.hp != null && Number.isFinite(+d.hp)) eu.hp = clamp(Math.floor(+d.hp), 0, eu.maxHp);
+        if (d.level != null && Number.isFinite(+d.level) && +d.level > 0)
+          authSincronizarNivel(eu, d.level); // solo sincroniza com teto; declarar nao basta
+        if (d.hp != null && Number.isFinite(+d.hp)) {
+          // cair de HP e livre; CURAR tem credito (regen/pocao) — HP
+          // sempre cheio declarado nao cola online
+          const pedido = clamp(Math.floor(+d.hp), 0, eu.maxHp);
+          eu.hpCredito = Math.min(eu.maxHp * .6, (eu.hpCredito || 0) + eu.maxHp * .05 * Math.max(dt, .08));
+          if (pedido <= eu.hp) eu.hp = pedido;
+          else {
+            const cura = Math.min(pedido - eu.hp, eu.hpCredito);
+            eu.hp += cura; eu.hpCredito -= cura;
+          }
+        }
         if (dt > 0) {
           const speed = CLASS_SPEED[eu.cls] * SPEED_TOLERANCE;
           if (Number.isFinite(+d.x) && d.x !== null && Number.isFinite(+d.z) && d.z !== null) {
