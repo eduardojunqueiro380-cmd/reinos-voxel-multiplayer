@@ -37,7 +37,7 @@ const path = require('path');
 const PORT = process.env.PORT || 8080;
 const SAVE_FILE = process.env.JOGADORES_FILE || path.join(__dirname, 'jogadores.json');
 const TICK_MS = 100;               // 10 snapshots/segundo
-const WORLD = 298;                 // limite do mapa (±298, igual ao cliente)
+const WORLD = 618;                 // limite do mapa (±618, igual ao cliente BOUND=620)
 const MAX_FRAME = 262144; /* save na nuvem cabe numa mensagem */           // mesmo teto do cliente (NET_MAX_MSG)
 const CLASS_SPEED = { guerreiro: 6.3, patrulheiro: 7.0, duelista: 7.9, mago: 6.6 };
 const SPEED_TOLERANCE = 1.45;      // folga p/ bônus de velocidade legítimos
@@ -211,7 +211,16 @@ const ZONAS_SRV = [
   { cx: 156, cz: 0, lvlMin: 280, lvlMax: 600, bossLevel: 600, bossHome: [236, -72], bossType: 'golem', bossName: 'FORJA VIVA, O COLOSSO',
     enemies: ['imp','orc','scorpion','magmaslime','lavabat','golem','hellhound','firemage','minotaur','bombimp','obsidiangolem','ashmage','salamander','crab','phoenix','hydra','worm','cyclops','berserker','chimera','gladiator'] },
   { cx: 0, cz: -156, lvlMin: 550, lvlMax: 1000, bossLevel: 1000, bossHome: [0, -236], bossType: 'boss', bossName: 'GUARDIÃO DO CRISTAL',
-    enemies: ['cultist','darkknight','wraith','voidspider','voidimp','crystalgolem','vampire','lich','shadowwolf','crystalspider','deathknight','voiddrake','voidpriest','voideye','lantern','serpent','squid','medusa','necromancer','sphinx','manticore','basilisk'] }
+    enemies: ['cultist','darkknight','wraith','voidspider','voidimp','crystalgolem','vampire','lich','shadowwolf','crystalspider','deathknight','voiddrake','voidpriest','voideye','lantern','serpent','squid','medusa','necromancer','sphinx','manticore','basilisk'] },
+  /* EXPANSAO: 4 regioes novas nos cantos (mapa 1240x1240) */
+  { cx: -440, cz: 440, lvlMin: 150, lvlMax: 420, bossLevel: 420, bossHome: [-360, 372], bossType: 'treantUmbral', bossName: 'ANCIÃO UMBRAL, A RAIZ VIVA',
+    enemies: ['sombraLobo','cogumeloUmbral','corujaUmbral','bruxaUmbral','aranhaUmbral','cervoUmbral','vagalume','treant','spider','shroom','ninja'] },
+  { cx: 440, cz: 440, lvlMin: 380, lvlMax: 680, bossLevel: 680, bossHome: [360, 372], bossType: 'escorpiaoReal', bossName: 'REI ESCORPIÃO, O OURO VIVO',
+    enemies: ['chacal','escorpiaoDourado','mumia','serpenteAreia','abutre','golemAreia','sacerdoteSol','besouroSol','cactus','sphinx'] },
+  { cx: -440, cz: -440, lvlMin: 620, lvlMax: 900, bossLevel: 900, bossHome: [-360, -372], bossType: 'leviataGelo', bossName: 'LEVIATÃ GLACIAL, O ABISMO',
+    enemies: ['loboAbissal','espectroGelo','golemAbismo','serpenteGelo','bruxoAbismo','aranhaAbismo','yetiAbissal','corujaAbismo','frostwraith','wyvern'] },
+  { cx: 440, cz: -440, lvlMin: 820, lvlMax: 1000, bossLevel: 1000, bossHome: [360, -372], bossType: 'serafimCaido', bossName: 'SERAFIM CAÍDO, A ASA PARTIDA',
+    enemies: ['anjoCaido','drakeCeu','olhoCeleste','golemNuvem','serpenteCeu','sacerdoteCeu','aranhaCeu','fenixCeu','valkyrie','lantern'] }
 ];
 const TIPOS_SRV = {
   slime:[34,2.6,8,12],goblin:[48,3.6,11,16],boar:[72,3.9,13,20],frog:[42,3.1,10,15],shroom:[58,2.7,12,19],
@@ -237,12 +246,24 @@ const TIPOS_SRV = {
   valkyrie:[165,5.4,25,88],shaman:[120,3.5,23,80,1],troll:[380,2.8,29,105],hydra:[340,3.6,28,112,1],
   worm:[240,3.9,26,96],cyclops:[330,3.1,30,108],berserker:[180,5,28,98],chimera:[300,4.9,29,118],
   gladiator:[220,4.2,27,100],squid:[210,4.4,29,116,1],medusa:[200,4,30,124,1],
-  necromancer:[185,3.5,30,132,1],sphinx:[360,4.3,32,142],manticore:[320,5.3,33,148,1],basilisk:[390,4.1,34,155]
+  necromancer:[185,3.5,30,132,1],sphinx:[360,4.3,32,142],manticore:[320,5.3,33,148,1],basilisk:[390,4.1,34,155],
+  sombraLobo:[150,6.2,25,82],cogumeloUmbral:[140,2.8,22,78],corujaUmbral:[110,5.6,24,84,1],bruxaUmbral:[150,3.6,27,98,1],
+  aranhaUmbral:[145,5.9,24,86],cervoUmbral:[240,5.8,27,96],vagalume:[90,4.6,20,72],treantUmbral:[430,2.1,32,165],
+  chacal:[165,6.4,28,96],escorpiaoDourado:[210,5,30,112],mumia:[300,2.7,30,118],serpenteAreia:[260,5.2,32,126],
+  abutre:[140,5.8,27,102],golemAreia:[380,2.4,34,140],sacerdoteSol:[175,3.6,31,128,1],besouroSol:[190,4.8,29,110],
+  escorpiaoReal:[480,4.6,38,200],
+  loboAbissal:[230,6.4,34,138],espectroGelo:[200,4.8,34,146],golemAbismo:[460,2.3,38,172],serpenteGelo:[330,5,37,160],
+  bruxoAbismo:[220,3.6,38,168,1],aranhaAbismo:[215,6,33,142],yetiAbissal:[420,3.1,39,176],corujaAbismo:[170,5.8,33,140,1],
+  leviataGelo:[560,4.8,42,240,1],
+  anjoCaido:[320,5.6,40,190],drakeCeu:[480,5,42,220,1],olhoCeleste:[280,4.2,40,196,1],golemNuvem:[540,2.4,44,230],
+  serpenteCeu:[400,5.2,43,216],sacerdoteCeu:[260,3.7,42,210,1],aranhaCeu:[270,6.1,39,188],fenixCeu:[240,6,41,204,1],
+  serafimCaido:[620,4.6,48,300],
+  royalslime:[120,2.4,14,40],bombgolem:[300,2.3,27,88],crystalbat:[135,5.3,25,84,1]
 };
 const SPAWN_SRV = { capPerto: 8, capTotal: 40, intervalo: 2.2, aggro: 11.5, leashDist: 21, leashCasa: 40, perseguidores: 6, persegueMax: 14 };
 const inimigos = new Map();       // id -> monstro simulado
 let inimigoSeq = 0, spawnAcum = 0;
-const chefaoRespawn = [0, 0, 0, 0];
+const chefaoRespawn = [0, 0, 0, 0, 0, 0, 0, 0];
 const codigosGrupo = new Map();   // codigo -> {partyId, donoId, ate}
 let eventoAtual = null;
 function proximoSlotEvento(t) { const slot = 20 * 60 * 1000; return Math.ceil((t + 1) / slot) * slot; }
@@ -300,10 +321,14 @@ function diretorSpawn(dt) {
     if (perto >= SPAWN_SRV.capPerto) continue;
     for (let tent = 0; tent < 12; tent++) {
       const a = Math.random() * Math.PI * 2, r = 20 + Math.random() * 10;  // nasce longe: sem aggro instantaneo
-      const x = clamp(j.x + Math.cos(a) * r, -296, 296), z = clamp(j.z + Math.sin(a) * r, -296, 296);
+      const x = clamp(j.x + Math.cos(a) * r, -616, 616), z = clamp(j.z + Math.sin(a) * r, -616, 616);
       if (Math.hypot(x - SAFE.x, z - SAFE.z) < SAFE.r + 7) continue;
       const region = regiaoSrv(x, z), zn = ZONAS_SRV[region];
-      if (Math.hypot(x - zn.cx, z - zn.cz) > 106) continue;
+      const dHome = Math.hypot(x - zn.cx, z - zn.cz);
+      let dSecond = 1e12;
+      ZONAS_SRV.forEach((zo, oi) => { if (oi !== region) dSecond = Math.min(dSecond, Math.hypot(x - zo.cx, z - zo.cz)); });
+      if (dHome > 106 && dSecond < dHome + 42) continue; /* fronteira entre biomas: sem spawn */
+      if (dHome <= 106 && dSecond < dHome + 26) continue;
       const type = zn.enemies[Math.floor(Math.random() * zn.enemies.length)];
       const level = clamp(Math.min(zn.lvlMax, Math.max(zn.lvlMin, j.level + Math.floor(Math.random() * 5) - 2)), 1, 1000);
       criarInimigo(type, x, z, { region, level, elite: Math.random() < 0.055 });
@@ -397,8 +422,8 @@ function simularMundo(dt) {
       e.angle = e.wanderA; andando = true;
     }
     if (andando) {
-      e.x = clamp(e.x + vx * dt, -296, 296);
-      e.z = clamp(e.z + vz * dt, -296, 296);
+      e.x = clamp(e.x + vx * dt, -616, 616);
+      e.z = clamp(e.z + vz * dt, -616, 616);
       const sd = Math.hypot(e.x - SAFE.x, e.z - SAFE.z);
       if (!e.boss && sd < SAFE.r + 1.1 && sd > 0.01) {
         e.x = SAFE.x + (e.x - SAFE.x) / sd * (SAFE.r + 1.1);
@@ -652,7 +677,7 @@ function listaOnline(eu) {
   const list = jogadoresOnline().map(j => ({
     name: j.name, cls: j.cls, clsName: CLS_NOMES[j.cls] || j.cls, level: j.level,
     guild: j.guild || '', title: j.title || '',
-    regionName: ['Vale Lúmen', 'Picos Gélidos', 'Caldeira', 'Santuário Roxo'][regiaoSrv(j.x, j.z)]
+    regionName: ['Vale Lúmen', 'Picos Gélidos', 'Caldeira', 'Santuário Roxo', 'Bosque Umbral', 'Dunas de Ouro', 'Abismo Glacial', 'Céu Partido'][regiaoSrv(j.x, j.z)]
   }));
   enviar(eu.socket, 'online', { list });
 }
@@ -728,7 +753,11 @@ const POIS_SRV = {
   'santuario-cripta': { name: 'Cripta dos Cultistas', x: -88, z: -208, region: 3 },
   'vale-caverna': { name: 'Caverna do Eco Verde', x: -88, z: 206, region: 0 },
   'picos-caverna': { name: 'Caverna da Presa Antiga', x: -244, z: 58, region: 1 },
-  'caldeira-caverna': { name: 'Caverna do Rio de Lava', x: 208, z: -92, region: 2 }
+  'caldeira-caverna': { name: 'Caverna do Rio de Lava', x: 208, z: -92, region: 2 },
+  'umbral-caverna': { name: 'Caverna dos Vaga-lumes', x: -528, z: 382, region: 4 },
+  'dunas-masmorra': { name: 'Pirâmide do Rei Escorpião', x: 528, z: 382, region: 5 },
+  'abismo-caverna': { name: 'Garganta do Leviatã', x: -528, z: -382, region: 6 },
+  'ceu-masmorra': { name: 'Catedral do Céu Partido', x: 528, z: -382, region: 7 }
 };
 const masmorras = new Map(); // partyId -> {poi,wave,total,membros:Set<id>,downed:{}}
 function dungeonOnda(partyId) {
@@ -903,7 +932,7 @@ function conviteRecompensa(eu) {
 function telemetriaRegistrar(eu, d) {
   const kind = ['morte', 'chefao', 'masmorra'].includes(d.kind) ? d.kind : null;
   if (!kind) return;
-  const chave = kind + ':' + clamp(Math.floor(+d.region) || 0, 0, 3);
+  const chave = kind + ':' + clamp(Math.floor(+d.region) || 0, 0, 7);
   telemetria[chave] = (telemetria[chave] || 0) + 1;
 }
 /* ---- 31: nuvem versionada ---- */
