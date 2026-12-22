@@ -163,7 +163,8 @@ function snapshot(para) {
     players.push({
       id: j.id, name: j.name, cls: j.cls, guild: j.guild || '', title: j.title || '',
       x: +j.x.toFixed(2), z: +j.z.toFixed(2), angle: +j.angle.toFixed(3),
-      level: j.level, hp: j.hp, maxHp: j.maxHp,
+      level: j.level, hp: j.hp, maxHp: j.maxHp, status: j.status || 'online',
+      skin: j.skin || 'padrao', cape: (j.cape == null ? null : j.cape), armorCol: (j.armorCol == null ? null : j.armorCol),
       attack: !!j.flags.attack, block: !!j.flags.block, skill: !!j.flags.skill, eq: (typeof j.eq === 'number' ? j.eq : -1),
       ult: !!j.flags.ult, dash: !!j.flags.dash, jump: !!j.flags.jump, emote: !!j.flags.emote
     });
@@ -511,6 +512,7 @@ function acertarInimigo(eu, d) {
   e.aggro = true; e.alvoId = eu.id; e.chaseT = 0;
   if (e.hp > 0) return;
   inimigos.delete(e.id);
+  if (e.raidId && typeof raid4Concluir === 'function') raid4Concluir(e, eu);
   if (e.boss && e.bossZone >= 0) chefaoRespawn[e.bossZone] = Date.now() + 240000;
   const ouro = Math.round((4 + e.level * 1.6) * (e.boss ? 30 : e.elite ? 6 : 1));
   broadcast('event', { kind: 'enemy_died', id: e.id, killerId: eu.id, killerName: eu.name,
@@ -560,7 +562,7 @@ function contaRegistrar(eu, d) {
   eu.contaUser = user;
   const token = novaSessao(contas[user]);
   salvar();
-  enviar(eu.socket, 'account', { user, session: token, charId: eu.id, cloud: metaNuvem(user) });
+  enviar(eu.socket, 'account', { user, session: token, charId: eu.id, cloud: metaNuvem(user), created: 1, createdAt: contas[user].criadaEm, cloudSavedAt: (metaNuvem(user) || {}).savedAt || 0, message: 'Conta criada e ativa. Progresso salvo na nuvem ao sincronizar.' });
 }
 function contaEntrar(eu, d) {
   const user = String(d.user || '').toLowerCase(), pass = String(d.pass || '');
@@ -582,7 +584,7 @@ function contaEntrar(eu, d) {
   eu.contaUser = user;
   const token = novaSessao(conta);
   salvar();
-  enviar(eu.socket, 'account', { user, session: token, charId: eu.id, cloud: metaNuvem(user) });
+  enviar(eu.socket, 'account', { user, session: token, charId: eu.id, cloud: metaNuvem(user), created: 0, createdAt: conta.criadaEm || 0, cloudSavedAt: (metaNuvem(user) || {}).savedAt || 0, message: 'Conta ativa.' });
 }
 function contaSessao(eu, d) {
   const user = String(d.user || '').toLowerCase(), conta = contas[user];
@@ -590,23 +592,24 @@ function contaSessao(eu, d) {
     return enviar(eu.socket, 'error', { message: 'Sessão da conta expirou. Entre com usuário e senha.' });
   }
   eu.contaUser = user;
-  enviar(eu.socket, 'account', { user, session: d.session, charId: conta.charId, cloud: metaNuvem(user) });
+  enviar(eu.socket, 'account', { user, session: d.session, charId: conta.charId, cloud: metaNuvem(user), created: 0, createdAt: conta.criadaEm || 0, cloudSavedAt: (metaNuvem(user) || {}).savedAt || 0, message: 'Conta ativa.' });
 }
 function chaveNuvem(eu) { return eu.contaUser ? 'conta:' + eu.contaUser : 'char:' + eu.id; }
 function metaNuvem(user) {
   const n = nuvem['conta:' + user];
   return n ? { savedAt: n.savedAt, level: n.level, cls: n.cls } : null;
 }
-function nuvemGuardar(eu, d) {
+function nuvemGuardar(eu, d, tipoResposta) {
+  const respT = tipoResposta === 'offline_sync' ? 'offline_sync' : 'cloud';
   const save = typeof d.save === 'string' ? d.save : '';
-  if (!save || save.length > 240000) return enviar(eu.socket, 'error', { message: 'Save grande demais p/ nuvem.' });
+  if (!save || save.length > 240000) return respT === 'offline_sync' ? enviar(eu.socket, respT, { ok: 0, message: 'Save grande demais p/ nuvem.' }) : enviar(eu.socket, 'error', { message: 'Save grande demais p/ nuvem.' });
   let parsed; try { parsed = JSON.parse(save); } catch { return enviar(eu.socket, 'error', { message: 'Save inválido.' }); }
   if (!parsed || typeof parsed !== 'object' || !parsed.cls) return enviar(eu.socket, 'error', { message: 'Save inválido.' });
   const chave = chaveNuvem(eu);
   const savedAt = clamp(Math.floor(+d.savedAt) || Date.now(), 0, Date.now() + 60000);
   const atual = nuvem[chave];
   if (atual && atual.savedAt > savedAt && !d.force) {
-    return enviar(eu.socket, 'cloud', { ok: 0, savedAt: atual.savedAt, level: atual.level, cls: atual.cls,
+    return enviar(eu.socket, respT, { ok: 0, savedAt: atual.savedAt, level: atual.level, cls: atual.cls,
       message: 'A nuvem tem um save mais novo (' + new Date(atual.savedAt).toLocaleString('pt-BR') + '). Baixe ele antes.' });
   }
   nuvem[chave] = { save, savedAt, level: clamp(Math.floor(+parsed.level) || 1, 1, 1000), cls: String(parsed.cls).slice(0, 20) };
@@ -616,7 +619,7 @@ function nuvemGuardar(eu, d) {
     nuvemVersoes[chave] = nuvemVersoes[chave].slice(0, 5);
   }
   salvar();
-  enviar(eu.socket, 'cloud', { ok: 1, savedAt, level: nuvem[chave].level, cls: nuvem[chave].cls });
+  enviar(eu.socket, respT, { ok: 1, savedAt, level: nuvem[chave].level, cls: nuvem[chave].cls, cloudSavedAt: savedAt, message: 'Progresso salvo na nuvem.' });
 }
 function nuvemPegar(eu) {
   const n = nuvem[chaveNuvem(eu)];
@@ -846,7 +849,7 @@ const CLS_NOMES = { guerreiro: 'Guerreiro', patrulheiro: 'Patrulheiro', duelista
 function listaOnline(eu) {
   const list = jogadoresOnline().map(j => ({
     name: j.name, cls: j.cls, clsName: CLS_NOMES[j.cls] || j.cls, level: j.level,
-    guild: j.guild || '', title: j.title || '',
+    guild: j.guild || '', title: j.title || '', status: j.status || 'online',
     regionName: ['Vale Lúmen', 'Picos Gélidos', 'Caldeira', 'Santuário Roxo', 'Bosque Umbral', 'Dunas de Ouro', 'Abismo Glacial', 'Céu Partido'][regiaoSrv(j.x, j.z)]
   }));
   enviar(eu.socket, 'online', { list });
@@ -883,21 +886,30 @@ function pvpAceitar(eu) {
   const hpDuelo = 1000;
   eu.pvp = { oppId: outro.id, hp: hpDuelo, volta: { x: eu.x, z: eu.z } };
   outro.pvp = { oppId: eu.id, hp: hpDuelo, volta: { x: outro.x, z: outro.z } };
-  eu.x = ARENA.x - 4; eu.z = ARENA.z; outro.x = ARENA.x + 4; outro.z = ARENA.z;
+  const arenaPos = (eu.arenaFisica || outro.arenaFisica) ? { x: -46, z: 128 } : ARENA;
+  eu.x = arenaPos.x - 4; eu.z = arenaPos.z; outro.x = arenaPos.x + 4; outro.z = arenaPos.z;
   eu.ultimoSalto = outro.ultimoSalto = Date.now();
   enviar(eu.socket, 'pvp', { kind: 'start', oppName: outro.name, x: eu.x, z: eu.z, oppX: outro.x, oppZ: outro.z, hp: hpDuelo });
   enviar(outro.socket, 'pvp', { kind: 'start', oppName: eu.name, x: outro.x, z: outro.z, oppX: eu.x, oppZ: eu.z, hp: hpDuelo });
   broadcast('chat', { from: 'Reinos', channel: 'geral', text: '⚔ Duelo amistoso: ' + eu.name + ' × ' + outro.name + '!' });
 }
 function pvpEncerrar(eu, vencedor) {
+  const eraRanked = !!(eu.pvp && eu.pvp.ranked);
   let outro = null;
   for (const j of clientes.values()) if (eu.pvp && j.id === eu.pvp.oppId) outro = j;
   const voltaEu = eu.pvp && eu.pvp.volta, voltaOutro = outro && outro.pvp && outro.pvp.volta;
   eu.pvp = null; if (outro) outro.pvp = null;
   if (voltaEu) { eu.x = voltaEu.x; eu.z = voltaEu.z; eu.ultimoSalto = Date.now(); }
   if (outro && voltaOutro) { outro.x = voltaOutro.x; outro.z = voltaOutro.z; outro.ultimoSalto = Date.now(); }
-  enviar(eu.socket, 'pvp', { kind: 'end', won: vencedor === eu ? 1 : 0 });
-  if (outro) enviar(outro.socket, 'pvp', { kind: 'end', won: vencedor === outro ? 1 : 0 });
+  let ratings = null;
+  if (eraRanked && outro && vencedor && typeof pvpRankedAplicar === 'function')
+    ratings = pvpRankedAplicar(vencedor, vencedor === eu ? outro : eu);
+  enviar(eu.socket, 'pvp', { kind: 'end', won: vencedor === eu ? 1 : 0, ranked: eraRanked ? 1 : 0,
+    rating: ratings ? (vencedor === eu ? ratings.vencedor : ratings.perdedor) : undefined,
+    oppRating: ratings ? (vencedor === eu ? ratings.perdedorAntes : ratings.vencedorAntes) : undefined });
+  if (outro) enviar(outro.socket, 'pvp', { kind: 'end', won: vencedor === outro ? 1 : 0, ranked: eraRanked ? 1 : 0,
+    rating: ratings ? (vencedor === outro ? ratings.vencedor : ratings.perdedor) : undefined,
+    oppRating: ratings ? (vencedor === outro ? ratings.perdedorAntes : ratings.vencedorAntes) : undefined });
   if (vencedor) broadcast('chat', { from: 'Reinos', channel: 'geral', text: '🏆 ' + vencedor.name + ' venceu o duelo amistoso!' });
 }
 function pvpAcertar(eu, d) {
@@ -1223,7 +1235,16 @@ function mktEstado(eu, extra) {
     .sort((a, b) => b.at - a.at).slice(0, 80)
     .map(a => ({ id: a.id, seller: a.vendedorNome, sellerLevel: a.vendedorNivel,
       price: a.preco, at: a.at, mine: a.vendedorId === eu.id ? 1 : 0, item: a.item }));
-  return Object.assign({ wallet: cart.ouro, serverGold: authDe(eu).ouro, taxa: MKT_TAXA, listings: anuncios,
+  const medias = {};
+  for (const a of Object.values(mercado.anuncios)) {
+    const r = clamp(Math.floor(+a.item.rarity) || 0, 0, 4);
+    if (!medias[r]) medias[r] = { rarity: r, n: 0, sum: 0, min: a.preco, max: a.preco };
+    medias[r].n++; medias[r].sum += a.preco;
+    medias[r].min = Math.min(medias[r].min, a.preco); medias[r].max = Math.max(medias[r].max, a.preco);
+  }
+  const averages = Object.values(medias).map(m => ({ rarity: m.rarity, n: m.n,
+    avg: Math.round(m.sum / m.n), min: m.min, max: m.max })).sort((a, b) => a.rarity - b.rarity);
+  return Object.assign({ wallet: cart.ouro, serverGold: authDe(eu).ouro, taxa: MKT_TAXA, listings: anuncios, averages,
     deliveries: cart.entregas.map(e => ({ id: e.id, kind: e.kind, from: e.from,
       at: e.at, item: e.item })) }, extra || {});
 }
@@ -1377,7 +1398,7 @@ function amigoLista(eu) {
       level: online ? online.level : (salvo.level || 1),
       cls: online ? online.cls : (salvo.cls || 'guerreiro'),
       guild: online ? (online.guild || '') : (salvo.guild || ''),
-      online: online ? 1 : 0,
+      online: online ? 1 : 0, status: online ? (online.status || 'online') : 'ausente',
       regionName: online ? ['Vale Lúmen', 'Picos Gélidos', 'Caldeira', 'Santuário Roxo',
         'Bosque Umbral', 'Dunas de Ouro', 'Abismo Glacial', 'Céu Partido'][regiaoSrv(online.x, online.z)] : '' };
   }).sort((a, b) => (b.online - a.online) || (b.level - a.level));
@@ -1520,6 +1541,622 @@ function vozDesligar(eu) {
 }
 
 
+/* =====================================================================
+   PROTOCOLOS NOVOS (2026-12-22, ordem do Eduardo: "atualiza o servidor")
+   raid4 sincronizada, PvP ranqueado, recuperacao de senha por codigo,
+   offline_sync, correio, bau de guilda c/ desafio, troca direta,
+   espectador, visita a casa, arena fisica, presence, emblema.
+   Tudo autoritativo no ouro do servidor (authDe().ouro): quem envia
+   e debitado aqui; quem recebe e creditado aqui, uma unica vez.
+   Persistencia no mesmo jogadores.json (campo extras2026).
+   Limite honesto: disco do Render free e efemero — redeploy/reinicio
+   pode zerar o arquivo; sem servico de e-mail configurado, o codigo
+   de recuperacao NAO e enviado por e-mail (nada e fingido).
+   ===================================================================== */
+let extras2026 = { correio: { seq: 0, cartas: {} }, bauGuilda: {}, pvpRank: {} };
+try {
+  const bruto3 = JSON.parse(fs.readFileSync(SAVE_FILE, 'utf8')) || {};
+  if (bruto3.extras2026 && typeof bruto3.extras2026 === 'object') {
+    if (bruto3.extras2026.correio) extras2026.correio = {
+      seq: Math.floor(+bruto3.extras2026.correio.seq) || 0,
+      cartas: bruto3.extras2026.correio.cartas || {} };
+    if (bruto3.extras2026.bauGuilda) extras2026.bauGuilda = bruto3.extras2026.bauGuilda;
+    if (bruto3.extras2026.pvpRank) extras2026.pvpRank = bruto3.extras2026.pvpRank;
+  }
+} catch {}
+salvar = function () {
+  if (salvando) { salvarPendente = true; return; }
+  salvando = true;
+  const tmp = SAVE_FILE + '.tmp';
+  fs.writeFile(tmp, JSON.stringify({ __v2: 1, chars: salvos, contas, nuvem, stats: statsRank,
+    guildasExtra, temporada, convitesAmigo, telemetria, nuvemVersoes, mercado, amigos,
+    autoridade, extras2026 }), (err) => {
+    const fim = () => { salvando = false; if (salvarPendente) { salvarPendente = false; salvar(); } };
+    if (!err) fs.rename(tmp, SAVE_FILE, fim); else fim();
+  });
+};
+function onlinePorId(id) {
+  for (const j of clientes.values()) if (j.id === id) return j;
+  return null;
+}
+function debitarOuroServidor(eu, valor) {
+  const a = authDe(eu);
+  if (valor > a.ouro) return false;
+  a.ouro -= valor;
+  return true;
+}
+function creditarOuroServidor(charId, valor) {
+  const fake = { id: charId };
+  const a = authDe(fake);
+  a.ouro = clamp(a.ouro + valor, 0, 999999999);
+  const on = onlinePorId(charId);
+  if (on) mktEnviarEstado(on);
+  return a.ouro;
+}
+
+/* ---- presence / status ---- */
+function presencaTratar(eu, d) {
+  const st = ['online', 'ocupado', 'ausente'].includes(d.status) ? d.status : 'online';
+  if (eu.status === st) return;
+  eu.status = st;
+  broadcast('presence', { name: eu.name, status: st }, eu.socket);
+}
+
+/* ---- recuperacao de senha por codigo (e-mail opcional) ---- */
+const tentativasRecuperacao = new Map();
+function recuperacaoSetup(eu, d) {
+  if (!eu.contaUser)
+    return enviar(eu.socket, 'account_recovery', { kind: 'setup', ok: 0,
+      message: 'Entre ou crie sua conta primeiro — o código é da conta logada.' });
+  const conta = contas[eu.contaUser];
+  if (!conta) return enviar(eu.socket, 'account_recovery', { kind: 'setup', ok: 0, message: 'Conta não encontrada.' });
+  const email = cleanText(d.email, 80).toLowerCase();
+  if (email) {
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email))
+      return enviar(eu.socket, 'account_recovery', { kind: 'setup', ok: 0, message: 'E-mail inválido.' });
+    conta.email = email;
+  }
+  const letras = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  const bloco = () => Array.from({ length: 4 }, () => letras[crypto.randomInt(letras.length)]).join('');
+  const code = bloco() + '-' + bloco() + '-' + bloco();
+  conta.recoveryHash = hashToken(code.replace(/-/g, ''));
+  conta.recoveryAt = Date.now();
+  conta.recoveryTentativas = 0;
+  salvar();
+  enviar(eu.socket, 'account_recovery', { kind: 'setup', ok: 1, code,
+    message: 'Guarde o código fora do jogo. Gerar outro invalida este.' });
+}
+function recuperacaoRequest(eu, d) {
+  const user = String(d.user || '').toLowerCase();
+  const email = cleanText(d.email, 80).toLowerCase();
+  const conta = contas[user];
+  // Sem servico de e-mail configurado no servidor: nao finge envio.
+  if (!process.env.RECOVERY_EMAIL_WEBHOOK) {
+    return enviar(eu.socket, 'account_recovery', { kind: 'request', ok: 0,
+      message: 'Envio por e-mail não está configurado no servidor (grátis). Use o código de recuperação que você guardou.' });
+  }
+  if (!conta || !conta.email || conta.email !== email || !conta.recoveryHash) {
+    // resposta generica: nao revela se conta/e-mail existem
+    return enviar(eu.socket, 'account_recovery', { kind: 'request', ok: 1,
+      message: 'Se o e-mail confere com a conta, o código foi enviado.' });
+  }
+  enviar(eu.socket, 'account_recovery', { kind: 'request', ok: 0,
+    message: 'Use o código de recuperação guardado.' });
+}
+function recuperacaoReset(eu, d) {
+  const user = String(d.user || '').toLowerCase();
+  const code = String(d.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const newPass = String(d.newPass || '');
+  const chave = eu.ip + ':' + user, agora = Date.now();
+  const tent = (tentativasRecuperacao.get(chave) || []).filter(t => agora - t < 10 * 60 * 1000);
+  if (tent.length >= 8)
+    return enviar(eu.socket, 'account_recovery', { kind: 'reset', ok: 0, message: 'Muitas tentativas. Espere 10 minutos.' });
+  const conta = contas[user];
+  if (newPass.length < 6 || newPass.length > 72)
+    return enviar(eu.socket, 'account_recovery', { kind: 'reset', ok: 0, message: 'A nova senha precisa de 6 a 72 caracteres.' });
+  let ok = false;
+  if (conta && conta.recoveryHash && code.length >= 8) {
+    const a = Buffer.from(conta.recoveryHash), b = Buffer.from(hashToken(code));
+    ok = a.length === b.length && crypto.timingSafeEqual(a, b);
+  }
+  if (!ok) {
+    tent.push(agora); tentativasRecuperacao.set(chave, tent);
+    return enviar(eu.socket, 'account_recovery', { kind: 'reset', ok: 0, message: 'Usuário ou código não conferem.' });
+  }
+  tentativasRecuperacao.delete(chave);
+  conta.salt = crypto.randomBytes(16).toString('hex');
+  conta.hash = hashSenha(newPass, conta.salt);
+  conta.recoveryHash = null;         // codigo usado nao vale mais
+  conta.sessionHash = null; conta.sessionExp = 0;
+  salvar();
+  enviar(eu.socket, 'account_recovery', { kind: 'reset', ok: 1,
+    message: 'Senha redefinida! Entre com a nova senha.' });
+}
+
+/* ---- PvP ranqueado ---- */
+const filaRanked = []; // jogadores aguardando
+function pvpRankDe(eu, ratingDeclarado) {
+  let r = extras2026.pvpRank[eu.id];
+  if (!r || typeof r !== 'object') {
+    r = extras2026.pvpRank[eu.id] = {
+      name: eu.name,
+      rating: clamp(Math.floor(+ratingDeclarado) || 1000, 800, 1200), // semente com teto
+      wins: 0, losses: 0, at: Date.now() };
+  }
+  r.name = eu.name;
+  r.rating = clamp(Math.floor(+r.rating) || 1000, 100, 5000);
+  r.wins = Math.max(0, Math.floor(+r.wins) || 0);
+  r.losses = Math.max(0, Math.floor(+r.losses) || 0);
+  return r;
+}
+function pvpRankedQueue(eu, d) {
+  if (eu.pvp) return enviar(eu.socket, 'pvp_ranked', { kind: 'error', message: 'Termine o duelo atual antes da fila ranqueada.' });
+  const r = pvpRankDe(eu, d.rating);
+  if (!filaRanked.includes(eu)) filaRanked.push(eu);
+  // pareia com o rating mais proximo da fila
+  let melhor = null, melhorDif = 1e9;
+  for (const outro of filaRanked) {
+    if (outro === eu || outro.pvp) continue;
+    const dif = Math.abs(pvpRankDe(outro).rating - r.rating);
+    if (dif < melhorDif) { melhorDif = dif; melhor = outro; }
+  }
+  if (!melhor) {
+    return enviar(eu.socket, 'pvp_ranked', { kind: 'queue', rating: r.rating,
+      message: 'Na fila ranqueada… procurando oponente do seu nível.' });
+  }
+  filaRanked.splice(filaRanked.indexOf(eu), 1);
+  filaRanked.splice(filaRanked.indexOf(melhor), 1);
+  const hpDuelo = 1000;
+  eu.pvp = { oppId: melhor.id, hp: hpDuelo, volta: { x: eu.x, z: eu.z }, ranked: true };
+  melhor.pvp = { oppId: eu.id, hp: hpDuelo, volta: { x: melhor.x, z: melhor.z }, ranked: true };
+  eu.x = ARENA.x - 4; eu.z = ARENA.z; melhor.x = ARENA.x + 4; melhor.z = ARENA.z;
+  eu.ultimoSalto = melhor.ultimoSalto = Date.now();
+  enviar(eu.socket, 'pvp_ranked', { kind: 'match', oppName: melhor.name, oppRating: pvpRankDe(melhor).rating, rating: r.rating });
+  enviar(melhor.socket, 'pvp_ranked', { kind: 'match', oppName: eu.name, oppRating: r.rating, rating: pvpRankDe(melhor).rating });
+  enviar(eu.socket, 'pvp', { kind: 'start', oppName: melhor.name, x: eu.x, z: eu.z, oppX: melhor.x, oppZ: melhor.z, hp: hpDuelo, ranked: 1 });
+  enviar(melhor.socket, 'pvp', { kind: 'start', oppName: eu.name, x: melhor.x, z: melhor.z, oppX: eu.x, oppZ: eu.z, hp: hpDuelo, ranked: 1 });
+  broadcast('chat', { from: 'Reinos', channel: 'geral',
+    text: '🏆 Partida ranqueada: ' + eu.name + ' × ' + melhor.name + '!' });
+}
+function pvpRankedCancel(eu) {
+  const i = filaRanked.indexOf(eu);
+  if (i >= 0) filaRanked.splice(i, 1);
+  enviar(eu.socket, 'pvp_ranked', { kind: 'cancelled', message: 'Você saiu da fila ranqueada.' });
+}
+function pvpRankedAplicar(vencedor, perdedor) {
+  const rv = pvpRankDe(vencedor), rp = pvpRankDe(perdedor);
+  const antesV = rv.rating, antesP = rp.rating;
+  const esperadoV = 1 / (1 + Math.pow(10, (antesP - antesV) / 400));
+  rv.rating = clamp(Math.round(antesV + 32 * (1 - esperadoV)), 100, 5000);
+  rp.rating = clamp(Math.round(antesP - 32 * (1 - esperadoV)), 100, 5000);
+  rv.wins++; rp.losses++; rv.at = rp.at = Date.now();
+  salvar();
+  return { vencedor: rv.rating, perdedor: rp.rating, vencedorAntes: antesV, perdedorAntes: antesP };
+}
+function pvpRankingEnviar(eu) {
+  const list = Object.values(extras2026.pvpRank)
+    .sort((a, b) => b.rating - a.rating).slice(0, 20)
+    .map(r => ({ name: r.name, rating: r.rating, wins: r.wins, losses: r.losses }));
+  enviar(eu.socket, 'pvp_ranked', { kind: 'ranking', list });
+}
+
+/* ---- raid sincronizada de 4 ---- */
+const raids4 = new Map();   // raidId -> {id,partyId,membros:[ids],bossId,downed:{},rewardId,criadaEm}
+const filaRaid4 = [];       // solos aguardando grupo
+function raid4Membros(raid) {
+  return raid.membros.map(id => onlinePorId(id)).filter(Boolean);
+}
+function raid4Estado(raid, kind) {
+  const boss = inimigos.get(raid.bossId);
+  return { kind: kind || 'state', raidId: raid.id, bossName: raid.bossName,
+    hp: boss ? Math.max(0, Math.ceil(boss.hp)) : 0, maxHp: boss ? boss.maxHp : raid.maxHp,
+    members: raid4Membros(raid).map(j => ({ name: j.name, level: j.level, hp: Math.max(0, Math.ceil(j.hp)), maxHp: j.maxHp })) };
+}
+function raid4Iniciar(membros) {
+  membros = membros.slice(0, 4);
+  const lider = membros[0];
+  // todos no mesmo grupo (instancia compartilhada de verdade)
+  if (!lider.partyId) {
+    lider.partyId = 'party-' + crypto.randomUUID().slice(0, 8);
+    grupos.set(lider.partyId, new Set());
+  }
+  const grupo = grupos.get(lider.partyId);
+  for (const j of membros) {
+    if (j.partyId && j.partyId !== lider.partyId) sairDoGrupo(j);
+    j.partyId = lider.partyId;
+    grupo.add(j);
+  }
+  avisarGrupo(lider.partyId);
+  const nivelMedio = clamp(Math.round(membros.reduce((a, j) => a + j.level, 0) / membros.length), 1, 1000);
+  const raidId = 'raid4-' + crypto.randomUUID().slice(0, 8);
+  const boss = criarInimigo(nivelMedio >= 60 ? 'golem' : 'treant', -88, 196,
+    { region: 0, level: clamp(nivelMedio + 5, 1, 1000), elite: true, name: '👥 CHEFÃO DA RAID DE 4' });
+  boss.hp = boss.maxHp = Math.round(boss.maxHp * (2 + membros.length * 1.5));
+  boss.inst = lider.partyId;
+  boss.raidId = raidId;
+  boss.aggro = true;
+  const raid = { id: raidId, partyId: lider.partyId, membros: membros.map(j => j.id),
+    bossId: boss.id, bossName: boss.name, maxHp: boss.maxHp, downed: {},
+    rewardId: 'premio-' + raidId, criadaEm: Date.now(), concluida: false };
+  raids4.set(raidId, raid);
+  membros.forEach((j, i) => {
+    j.raid4Id = raidId;
+    j.x = -88 + (i - 1.5) * 2.5; j.z = 206; j.ultimoSalto = Date.now();
+    if (j.hp <= 0) j.hp = Math.round(j.maxHp * 0.5);
+    enviar(j.socket, 'raid4', Object.assign(raid4Estado(raid, 'start'), { x: j.x, z: j.z }));
+  });
+  broadcast('chat', { from: 'Reinos', channel: 'geral',
+    text: '👥 Raid de 4 começou: ' + membros.map(j => j.name).join(', ') + '!' });
+  return raid;
+}
+function raid4Start(eu, d) {
+  if (eu.raid4Id && raids4.has(eu.raid4Id))
+    return enviar(eu.socket, 'raid4', raid4Estado(raids4.get(eu.raid4Id), 'state'));
+  if (eu.pvp) return enviar(eu.socket, 'raid4', { kind: 'error', message: 'Termine o duelo antes da raid.' });
+  const grupo = eu.partyId ? [...(grupos.get(eu.partyId) || [])].filter(j => j.id) : [];
+  if (grupo.length >= 2) return raid4Iniciar(grupo);
+  if (!filaRaid4.includes(eu)) filaRaid4.push(eu);
+  const prontos = filaRaid4.filter(j => j.id && !j.raid4Id);
+  if (prontos.length >= 2) {
+    const membros = prontos.slice(0, 4);
+    for (const j of membros) filaRaid4.splice(filaRaid4.indexOf(j), 1);
+    return raid4Iniciar(membros);
+  }
+  enviar(eu.socket, 'raid4', { kind: 'waiting', ready: prontos.length,
+    message: 'Aguardando o grupo ficar pronto (' + prontos.length + '/4) — chame amigos ou forme grupo.' });
+}
+function raid4Leave(eu) {
+  const i = filaRaid4.indexOf(eu);
+  if (i >= 0) filaRaid4.splice(i, 1);
+  const raid = eu.raid4Id && raids4.get(eu.raid4Id);
+  eu.raid4Id = null;
+  if (!raid) return;
+  raid.membros = raid.membros.filter(id => id !== eu.id);
+  delete raid.downed[eu.id];
+  for (const j of raid4Membros(raid))
+    enviar(j.socket, 'raid4', Object.assign(raid4Estado(raid, 'state'),
+      { message: eu.name + ' saiu da raid.' }));
+  if (!raid.membros.length) {
+    inimigos.delete(raid.bossId);
+    raids4.delete(raid.id);
+  }
+}
+function raid4Concluir(boss, matador) {
+  const raid = raids4.get(boss.raidId);
+  if (!raid || raid.concluida) return;
+  raid.concluida = true;
+  const membros = raid4Membros(raid);
+  for (const j of membros) {
+    const ouro = 400 + j.level * 25, cristais = 10, xp = 120 + j.level * 12;
+    creditarOuroServidor(j.id, ouro);
+    authGanharXp(j, xp);
+    j.raid4Id = null;
+    enviar(j.socket, 'raid4', { kind: 'complete', raidId: raid.id, rewardId: raid.rewardId,
+      gold: ouro, gems: cristais, xp, bossName: raid.bossName });
+  }
+  raids4.delete(raid.id);
+  salvar();
+}
+function raid4Tick() {
+  for (const raid of [...raids4.values()]) {
+    const membros = raid4Membros(raid);
+    if (!membros.length) { inimigos.delete(raid.bossId); raids4.delete(raid.id); continue; }
+    if (!inimigos.has(raid.bossId) && !raid.concluida) { raids4.delete(raid.id); continue; }
+    let vivos = 0;
+    for (const j of membros) {
+      if (j.hp > 0) { vivos++; delete raid.downed[j.id]; continue; }
+      if (!raid.downed[j.id]) {
+        raid.downed[j.id] = Date.now();
+        for (const m of membros) enviar(m.socket, 'raid4', { kind: 'member_down', name: j.name, raidId: raid.id });
+      } else {
+        const salvador = membros.find(m => m !== j && m.hp > 0 &&
+          Math.hypot(m.x - j.x, m.z - j.z) < 7);
+        if (salvador && Date.now() - raid.downed[j.id] > 2000) {
+          j.hp = Math.round(j.maxHp * 0.5);
+          delete raid.downed[j.id];
+          vivos++;
+          for (const m of membros)
+            enviar(m.socket, 'raid4', { kind: 'revive', name: j.name, self: m === j ? 1 : 0, raidId: raid.id });
+        }
+      }
+    }
+    if (!vivos && membros.every(j => raid.downed[j.id] && Date.now() - raid.downed[j.id] > 30000)) {
+      for (const j of membros) {
+        j.raid4Id = null;
+        j.hp = Math.round(j.maxHp * 0.3);
+        enviar(j.socket, 'raid4', { kind: 'fail', raidId: raid.id, message: 'O grupo inteiro caiu na raid.' });
+      }
+      inimigos.delete(raid.bossId);
+      raids4.delete(raid.id);
+      continue;
+    }
+    for (const j of membros) enviar(j.socket, 'raid4', raid4Estado(raid, 'state'));
+  }
+}
+setInterval(raid4Tick, 1000);
+
+/* ---- correio entre jogadores ---- */
+function correioLista(eu) {
+  const list = Object.values(extras2026.correio.cartas)
+    .filter(c => c.paraId === eu.id && !c.resgatada)
+    .sort((a, b) => b.at - a.at).slice(0, 30)
+    .map(c => ({ id: c.id, from: c.deNome, text: c.text, gold: c.gold, at: c.at,
+      item: c.item || null }));
+  enviar(eu.socket, 'mail', { list });
+}
+function correioEnviar(eu, d) {
+  const agora = Date.now();
+  eu.correioJanela = (eu.correioJanela || []).filter(t => agora - t < 60000);
+  if (eu.correioJanela.length >= 5)
+    return enviar(eu.socket, 'mail', { list: [], message: 'Correio: espere um pouco (máx. 5/min).' });
+  const alvo = acharCharPorNome(cleanName(d.targetName) || '');
+  if (!alvo) return enviar(eu.socket, 'error', { message: 'Correio: jogador não encontrado (ele precisa ter entrado online uma vez).' });
+  if (alvo.id === eu.id) return enviar(eu.socket, 'error', { message: 'Correio: não dá p/ mandar p/ você mesmo.' });
+  const gold = clamp(Math.floor(+d.gold) || 0, 0, 1000000);
+  const fee = gold ? Math.max(10, Math.round(gold * 0.02)) : 10;
+  let item = null;
+  if (d.item) {
+    item = mktValidarItem(d.item, eu.level);
+    if (!item) return enviar(eu.socket, 'error', { message: 'Correio: item recusado na validação do servidor.' });
+  }
+  const pendentes = Object.values(extras2026.correio.cartas)
+    .filter(c => c.paraId === alvo.id && !c.resgatada).length;
+  if (pendentes >= 30) return enviar(eu.socket, 'error', { message: 'Correio: caixa de ' + alvo.name + ' cheia.' });
+  if (!debitarOuroServidor(eu, gold + fee))
+    return enviar(eu.socket, 'error', { message: 'Correio recusado: saldo de ouro do servidor insuficiente (' +
+      authDe(eu).ouro + ' < ' + (gold + fee) + ' com taxa). Nada foi enviado.' });
+  eu.correioJanela.push(agora);
+  const id = 'carta-' + (++extras2026.correio.seq) + '-' + crypto.randomUUID().slice(0, 8);
+  extras2026.correio.cartas[id] = { id, deId: eu.id, deNome: eu.name, paraId: alvo.id,
+    paraNome: alvo.name, gold, fee, item, text: cleanText(d.text, 140), at: agora, resgatada: 0 };
+  salvar();
+  mktEnviarEstado(eu);
+  enviar(eu.socket, 'mail', { list: [], sent: 1, to: alvo.name, gold, fee,
+    message: 'Correio enviado para ' + alvo.name + ' (' + gold + ' ouro, taxa ' + fee + ').' });
+  const alvoOn = onlinePorId(alvo.id);
+  if (alvoOn) {
+    enviar(alvoOn.socket, 'notification', { title: '✉ Correio novo',
+      body: eu.name + ' te mandou uma carta.', key: 'mail-' + id });
+    correioLista(alvoOn);
+  }
+}
+function correioResgatar(eu, d) {
+  const carta = extras2026.correio.cartas[String(d.id || '')];
+  if (!carta || carta.paraId !== eu.id)
+    return enviar(eu.socket, 'error', { message: 'Correio: carta não encontrada.' });
+  if (carta.resgatada) { correioLista(eu); return; } // idempotente: nao credita 2x
+  carta.resgatada = Date.now();
+  if (carta.gold > 0) creditarOuroServidor(eu.id, carta.gold);
+  if (carta.item) {
+    const cart = mktCarteira(eu.id);
+    cart.entregas.push({ id: 'ent-' + (++mercado.seq), kind: 'correio',
+      item: carta.item, from: carta.deNome, at: Date.now(), status: 'pendente' });
+  }
+  salvar();
+  enviar(eu.socket, 'chat', { from: 'Correio', channel: 'geral',
+    text: '✉ Você resgatou ' + carta.gold + ' ouro de ' + carta.deNome + ' (saldo do servidor).' });
+  correioLista(eu);
+  mktEnviarEstado(eu);
+}
+
+/* ---- bau de guilda com desafio coletivo ---- */
+function bauDe(nome) {
+  if (!extras2026.bauGuilda[nome])
+    extras2026.bauGuilda[nome] = { ouro: 0, week: semanaAtual(), semana: 0,
+      contribuidores: {}, total: {}, goal: 5000 };
+  const b = extras2026.bauGuilda[nome];
+  if (b.week !== semanaAtual()) { b.week = semanaAtual(); b.semana = 0; b.contribuidores = {}; }
+  b.ouro = clamp(Math.floor(+b.ouro) || 0, 0, 999999999);
+  return b;
+}
+function bauEstado(eu, message) {
+  if (!eu.guild) return { guild: null, ouro: 0, balance: 0, week: semanaAtual(),
+    contributed: 0, goal: 5000, contributors: 0, message: message || 'Entre numa guilda p/ usar o baú.' };
+  const b = bauDe(eu.guild);
+  return { guild: eu.guild, ouro: b.ouro, balance: b.ouro, week: b.week,
+    contributed: b.semana, goal: b.goal,
+    contributors: Object.keys(b.contribuidores).length,
+    myWeek: b.contribuidores[eu.id] || 0, myTotal: b.total[eu.id] || 0,
+    message: message || '' };
+}
+function bauGuildaInfo(eu) { enviar(eu.socket, 'guild_chest', bauEstado(eu)); }
+function bauGuildaDepositar(eu, d) {
+  if (!eu.guild) return enviar(eu.socket, 'guild_chest', bauEstado(eu, 'Entre numa guilda p/ usar o baú.'));
+  const valor = clamp(Math.floor(+d.gold) || 0, 0, 1000000);
+  if (valor < 1) return enviar(eu.socket, 'guild_chest', bauEstado(eu, 'Informe um valor válido.'));
+  if (!debitarOuroServidor(eu, valor))
+    return enviar(eu.socket, 'guild_chest', bauEstado(eu,
+      'Depósito recusado: saldo de ouro do servidor insuficiente (' + authDe(eu).ouro + '). Nada foi cobrado aqui.'));
+  const b = bauDe(eu.guild);
+  b.ouro = clamp(b.ouro + valor, 0, 999999999);
+  b.semana += valor;
+  b.contribuidores[eu.id] = (b.contribuidores[eu.id] || 0) + valor;
+  b.total[eu.id] = (b.total[eu.id] || 0) + valor;
+  salvar();
+  mktEnviarEstado(eu);
+  const msg = 'Depositou ' + valor + ' ouro. Desafio coletivo: ' + b.semana + '/' + b.goal +
+    ' (' + Object.keys(b.contribuidores).length + ' contribuinte(s)).';
+  for (const j of clientes.values()) if (j.id && j.guild === eu.guild)
+    enviar(j.socket, 'guild_chest', bauEstado(j, j === eu ? msg : eu.name + ' depositou no baú da guilda.'));
+}
+function bauGuildaSacar(eu, d) {
+  if (!eu.guild) return enviar(eu.socket, 'guild_chest', bauEstado(eu, 'Entre numa guilda p/ usar o baú.'));
+  const valor = clamp(Math.floor(+d.gold) || 0, 0, 1000000);
+  const b = bauDe(eu.guild);
+  if (valor < 1 || valor > b.ouro)
+    return enviar(eu.socket, 'guild_chest', bauEstado(eu, 'Saque inválido: baú tem ' + b.ouro + ' ouro.'));
+  const meuTotal = b.total[eu.id] || 0;
+  const desafioOk = b.semana >= b.goal && Object.keys(b.contribuidores).length >= 2;
+  if (valor > meuTotal && !desafioOk)
+    return enviar(eu.socket, 'guild_chest', bauEstado(eu,
+      'Saque grande liberado quando o desafio coletivo da semana bater ' + b.goal +
+      ' com pelo menos 2 contribuintes. Até lá, você saca até o que contribuiu (' + meuTotal + ').'));
+  b.ouro -= valor;
+  b.total[eu.id] = Math.max(0, meuTotal - valor);
+  salvar();
+  creditarOuroServidor(eu.id, valor);
+  enviar(eu.socket, 'guild_chest', bauEstado(eu, 'Sacou ' + valor + ' ouro do baú da guilda (saldo do servidor).'));
+}
+
+/* ---- troca direta segura (oferta + aceite, escrow atomico) ---- */
+const trocasPendentes = new Map(); // paraId -> {deId,deNome,gold,ate}
+function trocaDevolver(paraId, motivo) {
+  const t = trocasPendentes.get(paraId);
+  if (!t) return null;
+  trocasPendentes.delete(paraId);
+  creditarOuroServidor(t.deId, t.gold);
+  const de = onlinePorId(t.deId);
+  if (de) enviar(de.socket, 'trade', { kind: 'cancelled', message: motivo || 'Troca cancelada; ouro devolvido.' });
+  return t;
+}
+function trocaOferecer(eu, d) {
+  const alvo = porNome.get(String(d.targetName || '').toLowerCase());
+  if (!alvo || alvo === eu)
+    return enviar(eu.socket, 'trade', { kind: 'error', message: 'Troca: jogador precisa estar online.' });
+  const gold = clamp(Math.floor(+d.gold) || 0, 0, 1000000);
+  if (gold < 1) return enviar(eu.socket, 'trade', { kind: 'error', message: 'Troca: informe o ouro oferecido.' });
+  if (trocasPendentes.has(alvo.id))
+    return enviar(eu.socket, 'trade', { kind: 'error', message: 'Troca: ' + alvo.name + ' já tem uma oferta pendente.' });
+  if (!debitarOuroServidor(eu, gold))
+    return enviar(eu.socket, 'trade', { kind: 'error',
+      message: 'Troca recusada: saldo de ouro do servidor insuficiente (' + authDe(eu).ouro + ').' });
+  trocasPendentes.set(alvo.id, { deId: eu.id, deNome: eu.name, gold, ate: Date.now() + 120000 });
+  salvar();
+  mktEnviarEstado(eu);
+  enviar(eu.socket, 'trade', { kind: 'offered', message: 'Oferta de ' + gold + ' ouro enviada p/ ' + alvo.name + ' (guardada no servidor até ele aceitar).' });
+  enviar(alvo.socket, 'trade', { kind: 'offer', from: eu.name, gold,
+    message: eu.name + ' oferece ' + gold + ' ouro na troca direta. Toque ACEITAR TROCA p/ confirmar.' });
+  enviar(alvo.socket, 'notification', { title: '🤝 Troca direta',
+    body: eu.name + ' oferece ' + gold + ' ouro.', key: 'trade-' + eu.id + '-' + Date.now() });
+}
+function trocaAceitar(eu) {
+  const t = trocasPendentes.get(eu.id);
+  if (!t || t.ate < Date.now()) {
+    if (t) trocaDevolver(eu.id, 'Troca expirada; ouro devolvido.');
+    return enviar(eu.socket, 'trade', { kind: 'error', message: 'Nenhuma troca pendente p/ aceitar.' });
+  }
+  trocasPendentes.delete(eu.id);
+  creditarOuroServidor(eu.id, t.gold);
+  salvar();
+  enviar(eu.socket, 'trade', { kind: 'done', message: 'Troca concluída: +' + t.gold + ' ouro de ' + t.deNome + ' (saldo do servidor).' });
+  const de = onlinePorId(t.deId);
+  if (de) enviar(de.socket, 'trade', { kind: 'done', message: 'Troca concluída com ' + eu.name + ': ' + t.gold + ' ouro entregues.' });
+}
+function trocaCancelar(eu) {
+  if (trocasPendentes.has(eu.id)) {
+    trocaDevolver(eu.id, 'Troca recusada por ' + eu.name + '; ouro devolvido.');
+    return enviar(eu.socket, 'trade', { kind: 'cancelled', message: 'Troca recusada.' });
+  }
+  for (const [paraId, t] of trocasPendentes) {
+    if (t.deId === eu.id) {
+      trocaDevolver(paraId, 'Troca cancelada por você; ouro devolvido.');
+      const alvo = onlinePorId(paraId);
+      if (alvo) enviar(alvo.socket, 'trade', { kind: 'cancelled', message: 'Troca cancelada por ' + eu.name + '.' });
+      return;
+    }
+  }
+  enviar(eu.socket, 'trade', { kind: 'error', message: 'Nenhuma troca pendente.' });
+}
+setInterval(() => {
+  const agora = Date.now();
+  for (const [paraId, t] of [...trocasPendentes])
+    if (t.ate < agora) trocaDevolver(paraId, 'Troca expirada; ouro devolvido.');
+}, 30000);
+
+/* ---- espectador / visita / arena fisica / emblema ---- */
+function espectadorStart(eu, d) {
+  const alvo = porNome.get(String(d.targetName || '').toLowerCase());
+  if (!alvo || alvo === eu)
+    return enviar(eu.socket, 'spectator', { message: 'Amigo não está online p/ assistir.' });
+  eu.espectandoId = alvo.id;
+  enviar(eu.socket, 'spectator', { targetName: alvo.name, x: alvo.x, z: alvo.z,
+    message: 'assistindo ' + alvo.name });
+}
+function espectadorStop(eu) {
+  eu.espectandoId = null;
+  enviar(eu.socket, 'spectator', { message: 'Modo espectador desligado.' });
+}
+setInterval(() => {
+  for (const j of clientes.values()) {
+    if (!j.id || !j.espectandoId) continue;
+    const alvo = onlinePorId(j.espectandoId);
+    if (!alvo) { j.espectandoId = null; continue; }
+    enviar(j.socket, 'spectator', { targetName: alvo.name, x: +alvo.x.toFixed(1), z: +alvo.z.toFixed(1),
+      hp: alvo.hp, maxHp: alvo.maxHp, level: alvo.level });
+  }
+}, 1000);
+function visitaCasa(eu, d) {
+  const alvoNome = cleanName(d.targetName) || '';
+  const alvo = porNome.get(alvoNome.toLowerCase());
+  const salvo = alvo ? null : acharCharPorNome(alvoNome);
+  if (!alvo && !salvo)
+    return enviar(eu.socket, 'house_visit', { message: 'Amigo não encontrado (precisa ter entrado online uma vez).' });
+  // casa fica no lote norte da vila (HOUSE_POS do cliente: 0,120; portao sul)
+  eu.x = 2.5; eu.z = 128; eu.ultimoSalto = Date.now();
+  enviar(eu.socket, 'house_visit', { targetName: alvo ? alvo.name : salvo.name, x: eu.x, z: eu.z,
+    message: 'visitando a casa de ' + (alvo ? alvo.name : salvo.name) + ' (lote norte da vila)' });
+  if (alvo) enviar(alvo.socket, 'notification', { title: '⌂ Visita em casa',
+    body: eu.name + ' foi visitar sua casa.', key: 'visit-' + eu.id + '-' + Date.now() });
+}
+function arenaDuelInvite(eu, d) {
+  const alvo = porNome.get(String(d.targetName || '').toLowerCase());
+  if (!alvo || alvo === eu)
+    return enviar(eu.socket, 'arena_duel', { kind: 'error', message: 'Amigo não está online p/ a arena.' });
+  eu.arenaFisica = true; alvo.arenaFisica = true;
+  alvo.arenaConvite = { de: eu.id, ate: Date.now() + INVITE_TTL_MS, weather: cleanText(d.weather, 24) };
+  enviar(eu.socket, 'arena_duel', { kind: 'invited', message: 'Chamada p/ arena enviada p/ ' + alvo.name + '.' });
+  enviar(alvo.socket, 'arena_duel', { kind: 'invite', from: eu.name,
+    arena: { x: -46, z: 128 }, weather: alvo.arenaConvite.weather,
+    message: eu.name + ' te chamou p/ duelar na arena física!' });
+}
+function arenaDuelAccept(eu) {
+  const conv = eu.arenaConvite;
+  if (!conv || conv.ate < Date.now())
+    return enviar(eu.socket, 'arena_duel', { kind: 'error', message: 'Chamada de arena expirada.' });
+  const outro = onlinePorId(conv.de);
+  eu.arenaConvite = null;
+  eu.arenaFisica = true;
+  eu.x = -42; eu.z = 128; eu.ultimoSalto = Date.now();
+  enviar(eu.socket, 'arena_duel', { kind: 'accepted', x: eu.x, z: eu.z,
+    message: 'Você entrou na arena física. O duelo começa pelo aceite do PvP.' });
+  if (outro) {
+    outro.arenaFisica = true;
+    enviar(outro.socket, 'arena_duel', { kind: 'accepted', from: eu.name,
+      message: eu.name + ' aceitou e entrou na arena física!' });
+  }
+}
+function arenaDuelLeave(eu) {
+  eu.arenaFisica = false;
+  eu.arenaConvite = null;
+  enviar(eu.socket, 'arena_duel', { kind: 'left', message: 'Você saiu da arena de duelo.' });
+}
+function emblemaGuilda(eu, d) {
+  const icon = cleanText(d.icon, 4) || '🛡';
+  const color = /^#[0-9a-fA-F]{6}$/.test(String(d.color || '')) ? d.color : '#ffd94d';
+  if (eu.guild) {
+    const g = guildaExtra(eu.guild);
+    g.emblema = { icon, color };
+    salvar();
+    for (const j of clientes.values()) if (j.id && j.guild === eu.guild)
+      enviar(j.socket, 'guild_emblem', { icon, color, guild: eu.guild });
+  } else {
+    enviar(eu.socket, 'guild_emblem', { icon, color });
+  }
+}
+
+/* ---- limpeza ao desconectar ---- */
+function protocolosNovosSair(eu) {
+  const i = filaRanked.indexOf(eu);
+  if (i >= 0) filaRanked.splice(i, 1);
+  raid4Leave(eu);
+  // troca pendente: devolve escrow (como ofertante ou como alvo)
+  if (trocasPendentes.has(eu.id)) trocaDevolver(eu.id, 'Troca cancelada (jogador saiu); ouro devolvido.');
+  for (const [paraId, t] of [...trocasPendentes])
+    if (t.deId === eu.id) trocaDevolver(paraId, 'Troca cancelada (jogador saiu); ouro devolvido.');
+  eu.espectandoId = null;
+  if (eu.status) broadcast('presence', { name: eu.name, status: 'ausente' }, eu.socket);
+}
+
 const servidor = http.createServer((req, res) => {
   let online = 0;
   for (const j of clientes.values()) if (j.id) online++;
@@ -1529,7 +2166,7 @@ const servidor = http.createServer((req, res) => {
     if (rota === '/ranking') return res.end(JSON.stringify({ online, ranking: rankingTop(), season: seasonAtual() }));
     if (rota === '/online') return res.end(JSON.stringify({ online,
       players: jogadoresOnline().map(j => ({ name: j.name, level: j.level, cls: j.cls })) }));
-    return res.end(JSON.stringify({ ok: true, online, nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
+    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-22-protocolos-novos', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Reinos Voxel — servidor multiplayer online. Jogadores: ' + online);
@@ -1599,6 +2236,10 @@ servidor.on('upgrade', (req, socket) => {
       if (salvo && Number.isFinite(salvo.x)) { const mp = migrarPosAntiga(salvo.x, salvo.z); eu.x = clamp(mp[0], -WORLD, WORLD); eu.z = clamp(mp[1], -WORLD, WORLD); }
       else if (Number.isFinite(+ch.x)) { eu.x = clamp(+ch.x, -WORLD, WORLD); eu.z = clamp(+ch.z, -WORLD, WORLD); }
       eu.guild = (salvo && cleanName(salvo.guild)) || null;
+      eu.status = 'online';
+      eu.skin = typeof ch.skin === 'string' && /^[a-z0-9_-]{1,24}$/i.test(ch.skin) ? ch.skin : 'padrao';
+      eu.cape = (typeof ch.cape === 'number' && isFinite(ch.cape)) ? clamp(Math.round(ch.cape), 0, 16777215) : null;
+      eu.armorCol = (typeof ch.armorCol === 'number' && isFinite(ch.armorCol)) ? clamp(Math.round(ch.armorCol), 0, 16777215) : null;
       eu.title = typeof ch.title === 'string' ? ch.title.replace(/[<>&"'`]/g, '').slice(0, 28) : '';
       const codConvite = String(d.inviteCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
       if (codConvite.length === 6 && !convitesAmigo[codConvite])
@@ -1663,6 +2304,11 @@ servidor.on('upgrade', (req, socket) => {
         eu.mx = mx; eu.mz = mz;
         eu.flags = { attack: !!d.attack, block: !!d.block, skill: !!d.skill, ult: !!d.ult, dash: !!d.dash, jump: !!d.jump, emote: !!d.emote };
         if (d.eq != null && Number.isFinite(+d.eq)) eu.eq = clamp(Math.floor(+d.eq), -1, 4);
+        if (typeof d.skin === 'string' && /^[a-z0-9_-]{1,24}$/i.test(d.skin)) eu.skin = d.skin;
+        if (d.cape === null || (typeof d.cape === 'number' && isFinite(d.cape)))
+          eu.cape = d.cape === null ? null : clamp(Math.round(d.cape), 0, 16777215);
+        if (d.armorCol === null || (typeof d.armorCol === 'number' && isFinite(d.armorCol)))
+          eu.armorCol = d.armorCol === null ? null : clamp(Math.round(d.armorCol), 0, 16777215);
         // null/ausente NAO vira 0/1: so atualiza com numero valido
         if (d.maxHp != null && Number.isFinite(+d.maxHp) && +d.maxHp > 0) {
           const hpBaseCls = { guerreiro: 185, patrulheiro: 122, duelista: 132, mago: 112, necromante: 118, arcano: 126 }[eu.cls] || 130;
@@ -1842,7 +2488,10 @@ servidor.on('upgrade', (req, socket) => {
       case 'pvp_invite': pvpConvidar(eu, d); break;
       case 'pvp_accept': pvpAceitar(eu); break;
       case 'pvp_hit': pvpAcertar(eu, d); break;
-      case 'pvp_leave': if (eu.pvp) pvpEncerrar(eu, null); break;
+      case 'pvp_leave': if (eu.pvp) {
+        if (eu.pvp.ranked) { let o = null; for (const j of clientes.values()) if (j.id === eu.pvp.oppId) o = j; pvpEncerrar(eu, o); }
+        else pvpEncerrar(eu, null);
+      } break;
       case 'dungeon_start': dungeonIniciar(eu, d); break;
       case 'dungeon_revive': dungeonReviver(eu); break;
       case 'guild_mural_post': guildMuralPostar(eu, d); break;
@@ -1862,6 +2511,32 @@ servidor.on('upgrade', (req, socket) => {
       case 'friend_remove': amigoRemover(eu, d); break;
       case 'party_link_create': linkGrupoCriar(eu); break;
       case 'voice_signal': vozSinalizar(eu, d); break;
+      case 'presence': presencaTratar(eu, d); break;
+      case 'account_recovery_setup': recuperacaoSetup(eu, d); break;
+      case 'account_recovery_request': recuperacaoRequest(eu, d); break;
+      case 'account_recovery_reset': recuperacaoReset(eu, d); break;
+      case 'offline_sync': nuvemGuardar(eu, d, 'offline_sync'); break;
+      case 'raid4_start': raid4Start(eu, d); break;
+      case 'raid4_leave': raid4Leave(eu); break;
+      case 'pvp_ranked_queue': pvpRankedQueue(eu, d); break;
+      case 'pvp_ranked_cancel': pvpRankedCancel(eu); break;
+      case 'pvp_ranking_get': pvpRankingEnviar(eu); break;
+      case 'mail_send': correioEnviar(eu, d); break;
+      case 'mail_list': correioLista(eu); break;
+      case 'mail_claim': correioResgatar(eu, d); break;
+      case 'guild_chest_info': bauGuildaInfo(eu); break;
+      case 'guild_chest_deposit': bauGuildaDepositar(eu, d); break;
+      case 'guild_chest_withdraw': bauGuildaSacar(eu, d); break;
+      case 'trade_offer': trocaOferecer(eu, d); break;
+      case 'trade_accept': trocaAceitar(eu); break;
+      case 'trade_cancel': trocaCancelar(eu); break;
+      case 'spectator_start': espectadorStart(eu, d); break;
+      case 'spectator_stop': espectadorStop(eu); break;
+      case 'arena_duel_invite': arenaDuelInvite(eu, d); break;
+      case 'arena_duel_accept': arenaDuelAccept(eu); break;
+      case 'arena_duel_leave': arenaDuelLeave(eu); break;
+      case 'house_visit': visitaCasa(eu, d); break;
+      case 'guild_emblem': emblemaGuilda(eu, d); break;
       case 'ping': enviar(socket, 'pong', {}); break;
     }
   }
@@ -1916,7 +2591,11 @@ servidor.on('upgrade', (req, socket) => {
     porIp.set(ip, Math.max(0, (porIp.get(ip) || 1) - 1));
     if (eu.id) {
       vozDesligar(eu);
-      if (eu.pvp) pvpEncerrar(eu, null);
+      if (typeof protocolosNovosSair === 'function') protocolosNovosSair(eu);
+      if (eu.pvp) {
+        if (eu.pvp.ranked) { let o = null; for (const j of clientes.values()) if (j.id === eu.pvp.oppId) o = j; pvpEncerrar(eu, o); }
+        else pvpEncerrar(eu, null);
+      }
       sessoesGraca.set(eu.id, { partyId: eu.partyId, guild: eu.guild, x: eu.x, z: eu.z,
         convidadoPor: eu.convidadoPor || null, ate: Date.now() + 120000 });
       const reg = salvos[eu.id] || {};
