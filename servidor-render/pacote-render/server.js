@@ -37,7 +37,7 @@ const path = require('path');
 const PORT = process.env.PORT || 8080;
 const SAVE_FILE = process.env.JOGADORES_FILE || path.join(__dirname, 'jogadores.json');
 const TICK_MS = 100;               // 10 snapshots/segundo
-const WORLD = 618;                 // limite do mapa (±618, igual ao cliente BOUND=620)
+const WORLD = 378;                 // limite do mapa (±378, igual ao cliente BOUND=380)
 const MAX_FRAME = 262144; /* save na nuvem cabe numa mensagem */           // mesmo teto do cliente (NET_MAX_MSG)
 const CLASS_SPEED = { guerreiro: 6.3, patrulheiro: 7.0, duelista: 7.9, mago: 6.6 };
 const SPEED_TOLERANCE = 1.45;      // folga p/ bônus de velocidade legítimos
@@ -212,14 +212,14 @@ const ZONAS_SRV = [
     enemies: ['imp','orc','scorpion','magmaslime','lavabat','golem','hellhound','firemage','minotaur','bombimp','obsidiangolem','ashmage','salamander','crab','phoenix','hydra','worm','cyclops','berserker','chimera','gladiator'] },
   { cx: 0, cz: -156, lvlMin: 550, lvlMax: 1000, bossLevel: 1000, bossHome: [0, -236], bossType: 'boss', bossName: 'GUARDIÃO DO CRISTAL',
     enemies: ['cultist','darkknight','wraith','voidspider','voidimp','crystalgolem','vampire','lich','shadowwolf','crystalspider','deathknight','voiddrake','voidpriest','voideye','lantern','serpent','squid','medusa','necromancer','sphinx','manticore','basilisk'] },
-  /* EXPANSAO: 4 regioes novas nos cantos (mapa 1240x1240) */
-  { cx: -440, cz: 440, lvlMin: 150, lvlMax: 420, bossLevel: 420, bossHome: [-360, 372], bossType: 'treantUmbral', bossName: 'ANCIÃO UMBRAL, A RAIZ VIVA',
+  /* 4 regioes nos cantos, ENCOSTADAS nas originais (centros +-224; mapa 760x760) */
+  { cx: -224, cz: 224, lvlMin: 150, lvlMax: 420, bossLevel: 420, bossHome: [-144, 156], bossType: 'treantUmbral', bossName: 'ANCIÃO UMBRAL, A RAIZ VIVA',
     enemies: ['sombraLobo','cogumeloUmbral','corujaUmbral','bruxaUmbral','aranhaUmbral','cervoUmbral','vagalume','treant','spider','shroom','ninja'] },
-  { cx: 440, cz: 440, lvlMin: 380, lvlMax: 680, bossLevel: 680, bossHome: [360, 372], bossType: 'escorpiaoReal', bossName: 'REI ESCORPIÃO, O OURO VIVO',
+  { cx: 224, cz: 224, lvlMin: 380, lvlMax: 680, bossLevel: 680, bossHome: [144, 156], bossType: 'escorpiaoReal', bossName: 'REI ESCORPIÃO, O OURO VIVO',
     enemies: ['chacal','escorpiaoDourado','mumia','serpenteAreia','abutre','golemAreia','sacerdoteSol','besouroSol','cactus','sphinx'] },
-  { cx: -440, cz: -440, lvlMin: 620, lvlMax: 900, bossLevel: 900, bossHome: [-360, -372], bossType: 'leviataGelo', bossName: 'LEVIATÃ GLACIAL, O ABISMO',
+  { cx: -224, cz: -224, lvlMin: 620, lvlMax: 900, bossLevel: 900, bossHome: [-144, -156], bossType: 'leviataGelo', bossName: 'LEVIATÃ GLACIAL, O ABISMO',
     enemies: ['loboAbissal','espectroGelo','golemAbismo','serpenteGelo','bruxoAbismo','aranhaAbismo','yetiAbissal','corujaAbismo','frostwraith','wyvern'] },
-  { cx: 440, cz: -440, lvlMin: 820, lvlMax: 1000, bossLevel: 1000, bossHome: [360, -372], bossType: 'serafimCaido', bossName: 'SERAFIM CAÍDO, A ASA PARTIDA',
+  { cx: 224, cz: -224, lvlMin: 820, lvlMax: 1000, bossLevel: 1000, bossHome: [144, -156], bossType: 'serafimCaido', bossName: 'SERAFIM CAÍDO, A ASA PARTIDA',
     enemies: ['anjoCaido','drakeCeu','olhoCeleste','golemNuvem','serpenteCeu','sacerdoteCeu','aranhaCeu','fenixCeu','valkyrie','lantern'] }
 ];
 const TIPOS_SRV = {
@@ -269,6 +269,15 @@ let eventoAtual = null;
 function proximoSlotEvento(t) { const slot = 20 * 60 * 1000; return Math.ceil((t + 1) / slot) * slot; }
 let proximoEventoEm = proximoSlotEvento(Date.now());
 
+function migrarPosAntiga(x, z) {
+  // mapa antigo: regioes dos cantos em +-440; agora +-224 (andaram 216 p/ o centro)
+  if (Math.abs(x) <= WORLD && Math.abs(z) <= WORLD) return [x, z];
+  const OLD8 = [[0,148],[-156,0],[156,0],[0,-156],[-440,440],[440,440],[-440,-440],[440,-440]];
+  let bi = 0, bd = 1e18;
+  OLD8.forEach((c, i) => { const d = (x - c[0]) ** 2 + (z - c[1]) ** 2; if (d < bd) { bd = d; bi = i; } });
+  if (bi >= 4) return [x - Math.sign(x) * 216, z - Math.sign(z) * 216];
+  return [x, z];
+}
 function regiaoSrv(x, z) {
   let best = 0, bd = 1e18;
   ZONAS_SRV.forEach((zn, i) => { const d = (x - zn.cx) ** 2 + (z - zn.cz) ** 2; if (d < bd) { bd = d; best = i; } });
@@ -321,7 +330,7 @@ function diretorSpawn(dt) {
     if (perto >= SPAWN_SRV.capPerto) continue;
     for (let tent = 0; tent < 12; tent++) {
       const a = Math.random() * Math.PI * 2, r = 20 + Math.random() * 10;  // nasce longe: sem aggro instantaneo
-      const x = clamp(j.x + Math.cos(a) * r, -616, 616), z = clamp(j.z + Math.sin(a) * r, -616, 616);
+      const x = clamp(j.x + Math.cos(a) * r, -376, 376), z = clamp(j.z + Math.sin(a) * r, -376, 376);
       if (Math.hypot(x - SAFE.x, z - SAFE.z) < SAFE.r + 7) continue;
       const region = regiaoSrv(x, z), zn = ZONAS_SRV[region];
       const dHome = Math.hypot(x - zn.cx, z - zn.cz);
@@ -422,8 +431,8 @@ function simularMundo(dt) {
       e.angle = e.wanderA; andando = true;
     }
     if (andando) {
-      e.x = clamp(e.x + vx * dt, -616, 616);
-      e.z = clamp(e.z + vz * dt, -616, 616);
+      e.x = clamp(e.x + vx * dt, -376, 376);
+      e.z = clamp(e.z + vz * dt, -376, 376);
       const sd = Math.hypot(e.x - SAFE.x, e.z - SAFE.z);
       if (!e.boss && sd < SAFE.r + 1.1 && sd > 0.01) {
         e.x = SAFE.x + (e.x - SAFE.x) / sd * (SAFE.r + 1.1);
@@ -754,10 +763,10 @@ const POIS_SRV = {
   'vale-caverna': { name: 'Caverna do Eco Verde', x: -88, z: 206, region: 0 },
   'picos-caverna': { name: 'Caverna da Presa Antiga', x: -244, z: 58, region: 1 },
   'caldeira-caverna': { name: 'Caverna do Rio de Lava', x: 208, z: -92, region: 2 },
-  'umbral-caverna': { name: 'Caverna dos Vaga-lumes', x: -528, z: 382, region: 4 },
-  'dunas-masmorra': { name: 'Pirâmide do Rei Escorpião', x: 528, z: 382, region: 5 },
-  'abismo-caverna': { name: 'Garganta do Leviatã', x: -528, z: -382, region: 6 },
-  'ceu-masmorra': { name: 'Catedral do Céu Partido', x: 528, z: -382, region: 7 }
+  'umbral-caverna': { name: 'Caverna dos Vaga-lumes', x: -312, z: 166, region: 4 },
+  'dunas-masmorra': { name: 'Pirâmide do Rei Escorpião', x: 312, z: 166, region: 5 },
+  'abismo-caverna': { name: 'Garganta do Leviatã', x: -312, z: -166, region: 6 },
+  'ceu-masmorra': { name: 'Catedral do Céu Partido', x: 312, z: -166, region: 7 }
 };
 const masmorras = new Map(); // partyId -> {poi,wave,total,membros:Set<id>,downed:{}}
 function dungeonOnda(partyId) {
@@ -1023,7 +1032,7 @@ servidor.on('upgrade', (req, socket) => {
       eu.maxHp = clamp(Math.floor(+ch.maxHp) || 100, 1, 100000);
       eu.hp = clamp(Math.floor(+ch.hp) || eu.maxHp, 0, eu.maxHp);
       eu.angle = Number.isFinite(+ch.angle) ? +ch.angle : Math.PI;
-      if (salvo && Number.isFinite(salvo.x)) { eu.x = clamp(salvo.x, -WORLD, WORLD); eu.z = clamp(salvo.z, -WORLD, WORLD); }
+      if (salvo && Number.isFinite(salvo.x)) { const mp = migrarPosAntiga(salvo.x, salvo.z); eu.x = clamp(mp[0], -WORLD, WORLD); eu.z = clamp(mp[1], -WORLD, WORLD); }
       else if (Number.isFinite(+ch.x)) { eu.x = clamp(+ch.x, -WORLD, WORLD); eu.z = clamp(+ch.z, -WORLD, WORLD); }
       eu.guild = (salvo && cleanName(salvo.guild)) || null;
       eu.title = typeof ch.title === 'string' ? ch.title.replace(/[<>&"'`]/g, '').slice(0, 28) : '';
