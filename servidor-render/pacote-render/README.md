@@ -55,3 +55,30 @@ node teste-protocolo.js  # sobe o servidor numa porta de teste e valida tudo
   aparelho sem o token = personagem novo no servidor (o save do jogo vai
   pelo EXPORTAR/IMPORTAR, que não carrega token nem IDs).
 - Persistência em arquivo JSON atômico (trocar por banco quando crescer).
+
+## 12 melhorias (2026-12-21) — mundo compartilhado de verdade
+- **Monstros e chefões simulados no servidor**: diretor de spawn justo
+  (teto 8 perto de cada jogador, nascimento a cada 2,2s longe do herói,
+  aggro 11,5, leash 21/40 da casa/14s, máx. 6 perseguidores), 4 chefões
+  nas arenas com respawn de 4 min, dano validado (distância + teto por
+  nível + rate-limit), morte com recompensa p/ quem matou e XP dividido
+  com o grupo. Masmorra/torre seguem locais de cada jogador.
+- **Contas**: usuário+senha (scrypt com salt, sessão de 30 dias com hash),
+  rate-limit de login. Sem e-mail/recuperação por enquanto.
+- **Save na nuvem**: por conta (ou por personagem), com proteção contra
+  sobrescrever save mais novo. **Ranking**: nível/poder/abates/chefões/
+  Torre/masmorras (só sobe, com tetos anti-trapaça básicos).
+- **Grupo por código** de 6 letras (10 min) + HP dos aliados no
+  `party_state`. **Evento mundial agendado** a cada 20 min (invasão/
+  chefão errante/chuva de cristais) com chefão de evento escalado.
+- Persistência v2 no mesmo `jogadores.json` (chars+contas+nuvem+stats);
+  formato antigo migra sem perder personagens. No Render free o disco é
+  efêmero: contas/nuvem podem zerar num restart — progresso local do
+  aparelho continua sendo a cópia principal.
+- Testes: `node teste-protocolo.js` 29/29 e `node teste-12-melhorias.js`
+  19/19 (2 clientes reais) em 2026-12-21.
+- **Deploy**: subir o `server.js` novo em
+  `servidor-render/pacote-render/` no GitHub (pacote pronto em
+  `../servidor-render.zip`) e Manual Deploy no Render. Cliente novo com
+  servidor antigo segue solo nos monstros (sem quebrar); cliente antigo
+  com servidor novo ignora as mensagens novas.

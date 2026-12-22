@@ -3,5 +3,5 @@ services:
     name: reinos-voxel-multiplayer
     runtime: node
     plan: free
-    buildCommand: ""
+    buildCommand: npm install
     startCommand: node server.js
