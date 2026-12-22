@@ -39,7 +39,7 @@ const SAVE_FILE = process.env.JOGADORES_FILE || path.join(__dirname, 'jogadores.
 const TICK_MS = 100;               // 10 snapshots/segundo
 const WORLD = 378;                 // limite do mapa (±378, igual ao cliente BOUND=380)
 const MAX_FRAME = 262144; /* save na nuvem cabe numa mensagem */           // mesmo teto do cliente (NET_MAX_MSG)
-const CLASS_SPEED = { guerreiro: 6.3, patrulheiro: 7.0, duelista: 7.9, mago: 6.6 };
+const CLASS_SPEED = { guerreiro: 6.3, patrulheiro: 7.0, duelista: 7.9, mago: 6.6, necromante: 6.6, arcano: 7.0 };
 const SPEED_TOLERANCE = 1.45;      // folga p/ bônus de velocidade legítimos
 const SPAWN = { x: 0, z: 182 };    // vila do Vale (spawn do cliente)
 const MAX_CONN = 200;              // teto total de conexões
@@ -164,7 +164,7 @@ function snapshot(para) {
       id: j.id, name: j.name, cls: j.cls, guild: j.guild || '', title: j.title || '',
       x: +j.x.toFixed(2), z: +j.z.toFixed(2), angle: +j.angle.toFixed(3),
       level: j.level, hp: j.hp, maxHp: j.maxHp,
-      attack: !!j.flags.attack, block: !!j.flags.block, skill: !!j.flags.skill,
+      attack: !!j.flags.attack, block: !!j.flags.block, skill: !!j.flags.skill, eq: (typeof j.eq === 'number' ? j.eq : -1),
       ult: !!j.flags.ult, dash: !!j.flags.dash, jump: !!j.flags.jump, emote: !!j.flags.emote
     });
   }
@@ -180,9 +180,12 @@ function avisarGrupo(partyId) {
 }
 function sairDoGrupo(j) {
   if (!j.partyId) return;
+  if (typeof vozDesligar === 'function') vozDesligar(j);
   const g = grupos.get(j.partyId);
   const pid = j.partyId; j.partyId = null;
-  if (g) { g.delete(j); if (g.size) avisarGrupo(pid); else grupos.delete(pid); }
+  if (g) { g.delete(j); if (g.size) avisarGrupo(pid);
+    else if (typeof linksGrupo === 'undefined' ||
+      ![...linksGrupo.values()].some(r => r.partyId === pid && r.ate > Date.now())) grupos.delete(pid); }
   enviar(j.socket, 'party_state', { id: null, members: [] });
 }
 function membrosGuilda(nome) {
@@ -611,7 +614,9 @@ function codigoGrupoCriar(eu) {
   enviar(eu.socket, 'party_code', { code: codigo, expiresMin: 10 });
 }
 function codigoGrupoEntrar(eu, d) {
-  const codigo = String(d.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  const codigoBruto = String(d.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
+  if (codigoBruto.length === 8 && typeof linkGrupoEntrar === 'function' && linkGrupoEntrar(eu, codigoBruto)) return;
+  const codigo = codigoBruto.slice(0, 6);
   const reg = codigosGrupo.get(codigo);
   if (!reg || reg.ate < Date.now()) return enviar(eu.socket, 'error', { message: 'Código de grupo inválido ou expirado.' });
   const grupo = grupos.get(reg.partyId);
@@ -638,6 +643,8 @@ let temporada = {};       // season -> {charId:{name,level,kills,bosses,points}}
 let convitesAmigo = {};   // codigo -> {donoId, donoNome, usados:[charId]}
 let telemetria = {};      // kind:region -> contador (so agregados, sem id)
 let nuvemVersoes = {};    // chave -> [{save,savedAt,level,cls}] (max 5)
+let mercado = { anuncios: {}, carteiras: {}, seq: 0 }; // mercado entre jogadores (autoritativo)
+let amigos = {};          // charId -> [{id,name,at}] lista de amigos persistente
 try {
   const bruto2 = JSON.parse(fs.readFileSync(SAVE_FILE, 'utf8')) || {};
   if (bruto2.__v2) {
@@ -646,6 +653,10 @@ try {
     convitesAmigo = bruto2.convitesAmigo || {};
     telemetria = bruto2.telemetria || {};
     nuvemVersoes = bruto2.nuvemVersoes || {};
+    if (bruto2.mercado && typeof bruto2.mercado === 'object') mercado = {
+      anuncios: bruto2.mercado.anuncios || {}, carteiras: bruto2.mercado.carteiras || {},
+      seq: Math.floor(+bruto2.mercado.seq) || 0 };
+    if (bruto2.amigos && typeof bruto2.amigos === 'object') amigos = bruto2.amigos;
   }
 } catch {}
 const _salvarProPrev = salvar;
@@ -655,7 +666,7 @@ salvar = function () {
   salvando = true;
   const tmp = SAVE_FILE + '.tmp';
   fs.writeFile(tmp, JSON.stringify({ __v2: 1, chars: salvos, contas, nuvem, stats: statsRank,
-    guildasExtra, temporada, convitesAmigo, telemetria, nuvemVersoes }), (err) => {
+    guildasExtra, temporada, convitesAmigo, telemetria, nuvemVersoes, mercado, amigos }), (err) => {
     const fim = () => { salvando = false; if (salvarPendente) { salvarPendente = false; salvar(); } };
     if (!err) fs.rename(tmp, SAVE_FILE, fim); else fim();
   });
@@ -681,7 +692,7 @@ function guildaExtra(nome) {
   return g;
 }
 /* ---- 18: lista online + ir ate o amigo ---- */
-const CLS_NOMES = { guerreiro: 'Guerreiro', patrulheiro: 'Patrulheiro', duelista: 'Duelista', mago: 'Mago Arcano' };
+const CLS_NOMES = { guerreiro: 'Guerreiro', patrulheiro: 'Patrulheiro', duelista: 'Duelista', mago: 'Mago Arcano', necromante: 'Necromante', arcano: 'Arqueiro Arcano' };
 function listaOnline(eu) {
   const list = jogadoresOnline().map(j => ({
     name: j.name, cls: j.cls, clsName: CLS_NOMES[j.cls] || j.cls, level: j.level,
@@ -959,6 +970,392 @@ function nuvemRestaurar(eu, d) {
 const sessoesGraca = new Map(); // characterId -> {partyId, guild, x, z, ate}
 setInterval(() => { dungeonTick(); chefeSemanalTick(); }, 1000);
 
+
+/* =====================================================================
+   MERCADO ENTRE JOGADORES (2026-12-22) — servidor autoritativo.
+   O servidor guarda anuncios, carteira de ouro do mercado e entregas.
+   Compra/venda/cancelamento sao atomicos (Node 1 thread: conferir e
+   gravar no mesmo passo) e idempotentes por opId (repetir a mesma
+   operacao nao duplica item nem ouro). Item sai do anuncio e vira
+   ENTREGA do comprador; so some do servidor quando o cliente confirma
+   que guardou na mochila (claim -> confirm). Taxa de 5% queimada.
+   Limite honesto: o loot solo nasce no cliente, entao o servidor valida
+   plausibilidade (slot/raridade/stats/poder x ilvl/preco), mas nao tem
+   como provar a origem de um item plausivel — igual ao save local hoje.
+   ===================================================================== */
+const MKT_TAXA = 0.05, MKT_MAX_ANUNCIOS = 8, MKT_EXPIRA_MS = 7 * 24 * 3600 * 1000;
+const MKT_SLOTS = ['arma', 'armadura', 'botas', 'amuleto'];
+const MKT_STAT_CAPS = { dmg: 3, hp: 5000, speed: 1, crit: 1, armor: .9, regen: 50, cd: .9,
+  lifesteal: .5, hpPct: 1, critDmg: 3, energy: 2, skillDmg: 2, ultDmg: 2 };
+const MKT_SETS = ['vale', 'presa', 'caldeira', 'santuario'];
+const MKT_UNIQUES = { lamina_amanhecer: 'arma', presa_rainha: 'arma', egide_groth: 'armadura',
+  manto_forja: 'armadura', passos_vento: 'botas', grevas_nevasca: 'botas',
+  coracao_guardiao: 'amuleto', olho_vazio: 'amuleto', machado_groth: 'arma',
+  uivo_presa: 'amuleto', couraca_forja: 'armadura', lamina_cristal: 'arma' };
+function mktCarteira(charId) {
+  if (!mercado.carteiras[charId])
+    mercado.carteiras[charId] = { ouro: 0, entregas: [], ops: {} };
+  const c = mercado.carteiras[charId];
+  if (!Array.isArray(c.entregas)) c.entregas = [];
+  if (!c.ops || typeof c.ops !== 'object') c.ops = {};
+  c.ouro = clamp(Math.floor(+c.ouro) || 0, 0, 999999999);
+  return c;
+}
+function mktPoder(stats) {
+  return Math.round((stats.dmg || 0) * 420 + (stats.hp || 0) * 1.15 + (stats.speed || 0) * 520 +
+    (stats.crit || 0) * 430 + (stats.armor || 0) * 460 + (stats.regen || 0) * 16 +
+    (stats.cd || 0) * 300 + (stats.lifesteal || 0) * 900 + (stats.hpPct || 0) * 380 +
+    (stats.critDmg || 0) * 160 + (stats.energy || 0) * 180 + (stats.skillDmg || 0) * 260 +
+    (stats.ultDmg || 0) * 260);
+}
+function mktValidarItem(bruto, nivelVendedor) {
+  if (!bruto || typeof bruto !== 'object' || Array.isArray(bruto)) return null;
+  if (!MKT_SLOTS.includes(bruto.slot)) return null;
+  const rarity = clamp(Math.floor(+bruto.rarity) || 0, 0, 4);
+  const ilvl = clamp(Math.floor(+bruto.ilvl) || 1, 1, 1000);
+  // item muito acima do nivel de quem anuncia: nao passa (anti-fabricacao grosseira)
+  if (ilvl > 200 + (nivelVendedor || 1) * 3) return null;
+  const stats = {};
+  for (const k of Object.keys(MKT_STAT_CAPS)) {
+    const v = +((bruto.stats || {})[k]);
+    if (Number.isFinite(v) && v > 0) stats[k] = Math.min(v, MKT_STAT_CAPS[k]);
+  }
+  if (!Object.keys(stats).length) return null;
+  const power = mktPoder(stats);
+  // teto de poder plausivel p/ o ilvl/raridade (item fabricado no maximo nao passa)
+  const tetoPoder = 900 + ilvl * 14 * (1 + rarity * .35);
+  if (power > tetoPoder) return null;
+  const item = { slot: bruto.slot, rarity, ilvl, stats, power,
+    name: cleanText(bruto.name, 56) || bruto.slot,
+    forge: clamp(Math.floor(+bruto.forge) || 0, 0, 10) };
+  if (MKT_SETS.includes(bruto.setId) && rarity >= 2) item.setId = bruto.setId;
+  if (MKT_UNIQUES[bruto.unique] === bruto.slot && rarity >= 3) item.unique = bruto.unique;
+  if (Array.isArray(bruto.affixes))
+    item.affixes = bruto.affixes.slice(0, 4).map(a => cleanText(a, 28)).filter(Boolean);
+  const enc = bruto.enchant;
+  if (enc && typeof enc === 'object' && MKT_STAT_CAPS[enc.key] !== undefined) {
+    const val = clamp(+enc.value || 0, 0, MKT_STAT_CAPS[enc.key]);
+    if (val > 0) item.enchant = { key: enc.key, value: val,
+      level: clamp(Math.floor(+enc.level) || 1, 1, 5) };
+  }
+  item.value = Math.round(14 + power * .55 + rarity * 26 + (item.unique ? 160 : 0) + (item.setId ? 40 : 0));
+  return item;
+}
+function mktPrecoOk(item, preco) {
+  const min = Math.max(10, Math.floor(item.value * .25));
+  const max = Math.min(5000000, Math.max(2000, item.value * 15));
+  return Number.isFinite(preco) && preco >= min && preco <= max;
+}
+function mktExpirar() {
+  const agora = Date.now(); let mudou = false;
+  for (const [id, a] of Object.entries(mercado.anuncios)) {
+    if (a.expiraEm && a.expiraEm < agora) {
+      delete mercado.anuncios[id];
+      const cart = mktCarteira(a.vendedorId);
+      cart.entregas.push({ id: 'ent-' + (++mercado.seq), kind: 'expirado',
+        item: a.item, from: 'Mercado', at: agora, status: 'pendente' });
+      mudou = true;
+    }
+  }
+  if (mudou) { salvar(); broadcast('market_update', {}); }
+}
+setInterval(mktExpirar, 60000);
+function mktEstado(eu, extra) {
+  mktExpirar();
+  const cart = mktCarteira(eu.id);
+  const anuncios = Object.values(mercado.anuncios)
+    .sort((a, b) => b.at - a.at).slice(0, 80)
+    .map(a => ({ id: a.id, seller: a.vendedorNome, sellerLevel: a.vendedorNivel,
+      price: a.preco, at: a.at, mine: a.vendedorId === eu.id ? 1 : 0, item: a.item }));
+  return Object.assign({ wallet: cart.ouro, taxa: MKT_TAXA, listings: anuncios,
+    deliveries: cart.entregas.map(e => ({ id: e.id, kind: e.kind, from: e.from,
+      at: e.at, item: e.item })) }, extra || {});
+}
+function mktEnviarEstado(eu, extra) { enviar(eu.socket, 'market_state', mktEstado(eu, extra)); }
+function mktOpId(d) {
+  return typeof d.opId === 'string' && /^[a-zA-Z0-9-]{6,64}$/.test(d.opId) ? d.opId : null;
+}
+function mktGravarOp(cart, opId, resultado) {
+  if (!opId) return;
+  cart.ops[opId] = Object.assign({ at: Date.now() }, resultado);
+  const chaves = Object.keys(cart.ops);
+  if (chaves.length > 60) chaves.sort((a, b) => cart.ops[a].at - cart.ops[b].at)
+    .slice(0, chaves.length - 60).forEach(k => delete cart.ops[k]);
+}
+function mktRate(eu) {
+  const agora = Date.now();
+  if (agora - (eu.ultimoMercado || 0) < 350) return false;
+  eu.ultimoMercado = agora; return true;
+}
+function mercadoTratar(eu, tipo, d) {
+  const cart = mktCarteira(eu.id);
+  if (tipo === 'market_list' || tipo === 'market_sync') {
+    const pedidos = Array.isArray(d.opIds) ? d.opIds.slice(0, 10) : [];
+    const opResults = {};
+    pedidos.forEach(id => { if (typeof id === 'string' && cart.ops[id]) opResults[id] = cart.ops[id]; });
+    mktEnviarEstado(eu, { opResults });
+    return;
+  }
+  // claim/confirm nao entram no rate-limit (recolher entrega nunca trava)
+  if (!['market_claim', 'market_confirm'].includes(tipo) && !mktRate(eu))
+    return enviar(eu.socket, 'error', { message: 'Mercado: espere um instante e tente de novo.' });
+  const opId = mktOpId(d);
+  if (opId && cart.ops[opId]) { // repeticao da mesma operacao: devolve o resultado, nao refaz
+    mktEnviarEstado(eu, { opResults: { [opId]: cart.ops[opId] } });
+    return;
+  }
+  const falhar = (msg) => {
+    if (opId) mktGravarOp(cart, opId, { ok: 0, kind: tipo, message: msg });
+    salvar();
+    mktEnviarEstado(eu, opId ? { opResults: { [opId]: cart.ops[opId] } } : {});
+    enviar(eu.socket, 'error', { message: msg });
+  };
+  if (tipo === 'market_deposit' || tipo === 'market_withdraw') {
+    const valor = Math.floor(+d.amount);
+    if (!Number.isFinite(valor) || valor < 1 || valor > 10000000)
+      return falhar('Mercado: valor inválido (1 a 10.000.000 de ouro).');
+    if (tipo === 'market_deposit') {
+      if (cart.ouro + valor > 999999999) return falhar('Mercado: carteira cheia.');
+      cart.ouro += valor;
+    } else {
+      if (cart.ouro < valor) return falhar('Mercado: carteira sem ouro suficiente (' + cart.ouro + ').');
+      cart.ouro -= valor;
+    }
+    if (opId) mktGravarOp(cart, opId, { ok: 1, kind: tipo, amount: valor });
+    salvar(); mktEnviarEstado(eu, opId ? { opResults: { [opId]: cart.ops[opId] } } : {});
+    return;
+  }
+  if (tipo === 'market_create') {
+    const meus = Object.values(mercado.anuncios).filter(a => a.vendedorId === eu.id).length;
+    if (meus >= MKT_MAX_ANUNCIOS) return falhar('Mercado: máximo de ' + MKT_MAX_ANUNCIOS + ' anúncios ativos. Cancele um antes.');
+    const item = mktValidarItem(d.item, eu.level);
+    if (!item) return falhar('Mercado: item recusado na validação do servidor.');
+    const preco = Math.floor(+d.price);
+    if (!mktPrecoOk(item, preco))
+      return falhar('Mercado: preço fora da faixa aceita p/ esse item (valor de referência ' + item.value + ' ouro).');
+    const id = 'an-' + (++mercado.seq) + '-' + crypto.randomUUID().slice(0, 8);
+    mercado.anuncios[id] = { id, vendedorId: eu.id, vendedorNome: eu.name,
+      vendedorNivel: eu.level, item, preco, at: Date.now(), expiraEm: Date.now() + MKT_EXPIRA_MS };
+    if (opId) mktGravarOp(cart, opId, { ok: 1, kind: tipo, listingId: id, amount: preco });
+    salvar(); mktEnviarEstado(eu, opId ? { opResults: { [opId]: cart.ops[opId] } } : {});
+    broadcast('market_update', {}, eu.socket);
+    return;
+  }
+  if (tipo === 'market_cancel') {
+    const a = mercado.anuncios[String(d.listingId || '')];
+    if (!a) return falhar('Mercado: anúncio não existe mais.');
+    if (a.vendedorId !== eu.id) return falhar('Mercado: esse anúncio não é seu.');
+    if (cart.entregas.length >= 24) return falhar('Mercado: recolha suas entregas antes de cancelar.');
+    delete mercado.anuncios[a.id];
+    cart.entregas.push({ id: 'ent-' + (++mercado.seq), kind: 'cancelamento',
+      item: a.item, from: 'Mercado', at: Date.now(), status: 'pendente' });
+    if (opId) mktGravarOp(cart, opId, { ok: 1, kind: tipo, listingId: a.id });
+    salvar(); mktEnviarEstado(eu, opId ? { opResults: { [opId]: cart.ops[opId] } } : {});
+    broadcast('market_update', {}, eu.socket);
+    return;
+  }
+  if (tipo === 'market_buy') {
+    const a = mercado.anuncios[String(d.listingId || '')];
+    if (!a) return falhar('Mercado: esse item já foi vendido ou retirado.');
+    if (a.vendedorId === eu.id) return falhar('Mercado: você não pode comprar o próprio anúncio.');
+    if (cart.ouro < a.preco)
+      return falhar('Mercado: deposite ouro na carteira antes (você tem ' + cart.ouro + ', custa ' + a.preco + ').');
+    if (cart.entregas.length >= 24) return falhar('Mercado: recolha suas entregas antes de comprar.');
+    // atomico: sai do anuncio, debita comprador, credita vendedor (menos taxa), vira entrega
+    delete mercado.anuncios[a.id];
+    cart.ouro -= a.preco;
+    const cartVendedor = mktCarteira(a.vendedorId);
+    const liquido = Math.floor(a.preco * (1 - MKT_TAXA));
+    cartVendedor.ouro = clamp(cartVendedor.ouro + liquido, 0, 999999999);
+    cart.entregas.push({ id: 'ent-' + (++mercado.seq), kind: 'compra',
+      item: a.item, from: a.vendedorNome, at: Date.now(), status: 'pendente' });
+    if (opId) mktGravarOp(cart, opId, { ok: 1, kind: tipo, listingId: a.id, amount: a.preco });
+    salvar(); mktEnviarEstado(eu, opId ? { opResults: { [opId]: cart.ops[opId] } } : {});
+    for (const j of clientes.values())
+      if (j.id === a.vendedorId) {
+        enviar(j.socket, 'chat', { from: 'Mercado', channel: 'geral',
+          text: '🏪 Seu item "' + a.item.name + '" vendeu por ' + a.preco + ' ouro (líquido ' + liquido + ' na carteira).' });
+        mktEnviarEstado(j);
+      }
+    broadcast('market_update', {}, eu.socket);
+    return;
+  }
+  if (tipo === 'market_claim') {
+    const ent = cart.entregas.find(e => e.id === String(d.deliveryId || ''));
+    if (!ent) return enviar(eu.socket, 'error', { message: 'Mercado: entrega não encontrada.' });
+    ent.status = 'entregando'; salvar();
+    enviar(eu.socket, 'market_delivery', { delivery: { id: ent.id, kind: ent.kind,
+      from: ent.from, item: ent.item } });
+    return;
+  }
+  if (tipo === 'market_confirm') {
+    const antes = cart.entregas.length;
+    cart.entregas = cart.entregas.filter(e => e.id !== String(d.deliveryId || ''));
+    if (cart.entregas.length !== antes) salvar();
+    mktEnviarEstado(eu);
+    return;
+  }
+}
+
+
+/* =====================================================================
+   AMIGOS + CONVITE POR LINK (2026-12-22)
+   Amizade e mutua e persistente (charId). Link de grupo: codigo de 8
+   letras valido por 24h; o grupo sobrevive vazio enquanto o link vale
+   e o dono volta p/ ele ao reconectar. Quem abre o link entra direto.
+   ===================================================================== */
+const linksGrupo = new Map(); // codigo -> {partyId, donoId, ate}
+function amigoLista(eu) {
+  const lista = (amigos[eu.id] || []).map(a => {
+    const online = [...clientes.values()].find(j => j.id === a.id);
+    const salvo = salvos[a.id] || {};
+    return { id: a.id, name: online ? online.name : (a.name || salvo.name || '?'),
+      level: online ? online.level : (salvo.level || 1),
+      cls: online ? online.cls : (salvo.cls || 'guerreiro'),
+      guild: online ? (online.guild || '') : (salvo.guild || ''),
+      online: online ? 1 : 0,
+      regionName: online ? ['Vale Lúmen', 'Picos Gélidos', 'Caldeira', 'Santuário Roxo',
+        'Bosque Umbral', 'Dunas de Ouro', 'Abismo Glacial', 'Céu Partido'][regiaoSrv(online.x, online.z)] : '' };
+  }).sort((a, b) => (b.online - a.online) || (b.level - a.level));
+  enviar(eu.socket, 'friends', { list: lista });
+}
+function acharCharPorNome(nome) {
+  const chave = String(nome || '').toLowerCase();
+  const online = porNome.get(chave);
+  if (online) return { id: online.id, name: online.name };
+  for (const [id, s] of Object.entries(salvos))
+    if (s && typeof s.name === 'string' && s.name.toLowerCase() === chave)
+      return { id, name: s.name };
+  return null;
+}
+function amigoAdicionar(eu, d) {
+  const alvo = acharCharPorNome(cleanName(d.targetName) || '');
+  if (!alvo) return enviar(eu.socket, 'error',
+    { message: 'Amigo não encontrado. Ele precisa ter entrado online ao menos uma vez com esse nome.' });
+  if (alvo.id === eu.id) return enviar(eu.socket, 'error', { message: 'Você já é seu melhor amigo 😄' });
+  if (!amigos[eu.id]) amigos[eu.id] = [];
+  if (!amigos[alvo.id]) amigos[alvo.id] = [];
+  if (amigos[eu.id].some(a => a.id === alvo.id))
+    return enviar(eu.socket, 'error', { message: alvo.name + ' já está na sua lista de amigos.' });
+  if (amigos[eu.id].length >= 60 || amigos[alvo.id].length >= 60)
+    return enviar(eu.socket, 'error', { message: 'Lista de amigos cheia (máx. 60).' });
+  amigos[eu.id].push({ id: alvo.id, name: alvo.name, at: Date.now() });
+  amigos[alvo.id].push({ id: eu.id, name: eu.name, at: Date.now() });
+  salvar();
+  enviar(eu.socket, 'chat', { from: 'Reinos', channel: 'geral',
+    text: '👥 ' + alvo.name + ' agora é seu amigo nos Reinos!' });
+  amigoLista(eu);
+  for (const j of clientes.values()) if (j.id === alvo.id) {
+    enviar(j.socket, 'chat', { from: 'Reinos', channel: 'geral',
+      text: '👥 ' + eu.name + ' adicionou você como amigo!' });
+    amigoLista(j);
+  }
+}
+function amigoRemover(eu, d) {
+  const alvo = acharCharPorNome(cleanName(d.targetName) || '');
+  if (!alvo) return enviar(eu.socket, 'error', { message: 'Amigo não encontrado.' });
+  amigos[eu.id] = (amigos[eu.id] || []).filter(a => a.id !== alvo.id);
+  amigos[alvo.id] = (amigos[alvo.id] || []).filter(a => a.id !== eu.id);
+  salvar();
+  amigoLista(eu);
+  for (const j of clientes.values()) if (j.id === alvo.id) amigoLista(j);
+}
+function linkGrupoCriar(eu) {
+  if (!eu.partyId) {
+    eu.partyId = 'party-' + crypto.randomUUID().slice(0, 8);
+    grupos.set(eu.partyId, new Set([eu]));
+  }
+  // reaproveita link valido do mesmo grupo
+  for (const [codigo, reg] of linksGrupo)
+    if (reg.partyId === eu.partyId && reg.ate > Date.now())
+      return enviar(eu.socket, 'party_link', { code: codigo, expiresH: 24 });
+  let codigo = '';
+  const letras = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  do { codigo = Array.from({ length: 8 }, () => letras[Math.floor(Math.random() * letras.length)]).join(''); }
+  while (linksGrupo.has(codigo) || codigosGrupo.has(codigo));
+  linksGrupo.set(codigo, { partyId: eu.partyId, donoId: eu.id, ate: Date.now() + 24 * 3600 * 1000 });
+  avisarGrupo(eu.partyId);
+  enviar(eu.socket, 'party_link', { code: codigo, expiresH: 24 });
+}
+function linkGrupoEntrar(eu, codigo) {
+  const reg = linksGrupo.get(codigo);
+  if (!reg || reg.ate < Date.now()) return false;
+  let grupo = grupos.get(reg.partyId);
+  if (!grupo) { grupo = new Set(); grupos.set(reg.partyId, grupo); }
+  if (grupo.size >= PARTY_MAX && !grupo.has(eu)) {
+    enviar(eu.socket, 'error', { message: 'Grupo do link cheio (máx. ' + PARTY_MAX + ').' });
+    return true;
+  }
+  sairDoGrupo(eu);
+  eu.partyId = reg.partyId;
+  grupo.add(eu);
+  avisarGrupo(eu.partyId);
+  broadcast('chat', { from: 'Reinos', channel: 'geral',
+    text: eu.name + ' entrou no grupo pelo link de convite.' }, eu.socket);
+  enviar(eu.socket, 'chat', { from: 'Reinos', channel: 'geral',
+    text: '👥 Você entrou no grupo do link! A vida dos aliados aparece na tela.' });
+  return true;
+}
+setInterval(() => { // limpa links vencidos e grupos vazios sem link
+  const agora = Date.now();
+  for (const [codigo, reg] of linksGrupo) if (reg.ate < agora) linksGrupo.delete(codigo);
+  for (const [pid, g] of grupos)
+    if (!g.size && ![...linksGrupo.values()].some(r => r.partyId === pid && r.ate > agora))
+      grupos.delete(pid);
+}, 60000);
+
+
+
+/* =====================================================================
+   VOZ NO GRUPO (2026-12-22) — sinalizacao WebRTC pelo servidor.
+   O servidor NAO carrega audio: so repassa oferta/resposta/ICE entre
+   membros do MESMO grupo (privacidade: fora do grupo nao sinaliza).
+   Audio vai direto entre os aparelhos (STUN publico no cliente).
+   Limite honesto: algumas redes (NAT rigido) pedem servidor TURN,
+   que costuma ser pago — nada foi ativado; nesses casos a voz pode
+   nao conectar e o chat/grupo seguem normais.
+   ===================================================================== */
+function vozSinalizar(eu, d) {
+  const kind = ['join', 'leave', 'offer', 'answer', 'ice'].includes(d.kind) ? d.kind : null;
+  if (!kind) return;
+  if (!eu.partyId) return enviar(eu.socket, 'error',
+    { message: 'Voz é só dentro do grupo: forme um grupo antes (convite ou link).' });
+  const agora = Date.now();
+  eu.vozJanela = (eu.vozJanela || []).filter(t => agora - t < 60000);
+  if (eu.vozJanela.length >= 90) return; // anti-flood de sinalizacao
+  eu.vozJanela.push(agora);
+  const grupo = grupos.get(eu.partyId) || new Set();
+  if (kind === 'join' || kind === 'leave') {
+    eu.vozOn = kind === 'join';
+    const peers = [...grupo].filter(j => j !== eu && j.vozOn)
+      .map(j => ({ id: j.id, name: j.name }));
+    if (kind === 'join') enviar(eu.socket, 'voice_peers', { peers });
+    for (const j of grupo) if (j !== eu)
+      enviar(j.socket, 'voice_signal', { kind: kind === 'join' ? 'peer-join' : 'peer-leave',
+        fromId: eu.id, fromName: eu.name });
+    return;
+  }
+  const alvo = [...grupo].find(j => j.id === String(d.toId || ''));
+  if (!alvo || alvo === eu) return; // so dentro do grupo
+  const msg = { kind, fromId: eu.id, fromName: eu.name };
+  if (kind === 'offer' || kind === 'answer') {
+    if (typeof d.sdp !== 'string' || d.sdp.length > 14000) return;
+    msg.sdp = d.sdp;
+  } else if (kind === 'ice') {
+    if (typeof d.candidate !== 'string' || d.candidate.length > 2400) return;
+    msg.candidate = d.candidate;
+  }
+  enviar(alvo.socket, 'voice_signal', msg);
+}
+function vozDesligar(eu) {
+  if (!eu.vozOn) return;
+  eu.vozOn = false;
+  if (eu.partyId) for (const j of grupos.get(eu.partyId) || [])
+    if (j !== eu) enviar(j.socket, 'voice_signal',
+      { kind: 'peer-leave', fromId: eu.id, fromName: eu.name });
+}
+
+
 const servidor = http.createServer((req, res) => {
   let online = 0;
   for (const j of clientes.values()) if (j.id) online++;
@@ -1069,6 +1466,19 @@ servidor.on('upgrade', (req, socket) => {
       enviar(socket, 'snapshot', snapshot());
       if (eu.guild) avisarGuilda(eu.guild);
       if (eu.partyId) avisarGrupo(eu.partyId);
+      { const cart = mktCarteira(eu.id);
+        if (cart.entregas.length || cart.ouro > 0) mktEnviarEstado(eu); }
+      if (!eu.partyId) { // dono de link de grupo valido volta p/ o grupo do link
+        for (const reg of linksGrupo.values()) {
+          if (reg.donoId === eu.id && reg.ate > Date.now()) {
+            let g = grupos.get(reg.partyId);
+            if (!g) { g = new Set(); grupos.set(reg.partyId, g); }
+            if (g.size < PARTY_MAX) { eu.partyId = reg.partyId; g.add(eu); avisarGrupo(eu.partyId); }
+            break;
+          }
+        }
+      }
+      if ((amigos[eu.id] || []).length) amigoLista(eu);
       return;
     }
     if (!eu.id) return; // tudo o resto exige hello primeiro
@@ -1084,6 +1494,7 @@ servidor.on('upgrade', (req, socket) => {
         if (len > 1) { mx /= len; mz /= len; }
         eu.mx = mx; eu.mz = mz;
         eu.flags = { attack: !!d.attack, block: !!d.block, skill: !!d.skill, ult: !!d.ult, dash: !!d.dash, jump: !!d.jump, emote: !!d.emote };
+        if (d.eq != null && Number.isFinite(+d.eq)) eu.eq = clamp(Math.floor(+d.eq), -1, 4);
         // null/ausente NAO vira 0/1: so atualiza com numero valido
         if (d.maxHp != null && Number.isFinite(+d.maxHp) && +d.maxHp > 0) eu.maxHp = clamp(Math.floor(+d.maxHp), 1, 100000);
         if (d.level != null && Number.isFinite(+d.level) && +d.level > 0) {
@@ -1263,6 +1674,14 @@ servidor.on('upgrade', (req, socket) => {
       case 'cloud_restore': nuvemRestaurar(eu, d); break;
       case 'weekly_boss_info': enviar(socket, 'weekly_boss',
         { active: chefeSemanal ? 1 : 0, nextAt: proximoSabado19() }); break;
+      case 'market_list': case 'market_sync': case 'market_deposit': case 'market_withdraw':
+      case 'market_create': case 'market_cancel': case 'market_buy':
+      case 'market_claim': case 'market_confirm': mercadoTratar(eu, msg.t, d); break;
+      case 'friends_list': amigoLista(eu); break;
+      case 'friend_add': amigoAdicionar(eu, d); break;
+      case 'friend_remove': amigoRemover(eu, d); break;
+      case 'party_link_create': linkGrupoCriar(eu); break;
+      case 'voice_signal': vozSinalizar(eu, d); break;
       case 'ping': enviar(socket, 'pong', {}); break;
     }
   }
@@ -1316,6 +1735,7 @@ servidor.on('upgrade', (req, socket) => {
     clearTimeout(eu.helloTimer);
     porIp.set(ip, Math.max(0, (porIp.get(ip) || 1) - 1));
     if (eu.id) {
+      vozDesligar(eu);
       if (eu.pvp) pvpEncerrar(eu, null);
       sessoesGraca.set(eu.id, { partyId: eu.partyId, guild: eu.guild, x: eu.x, z: eu.z,
         convidadoPor: eu.convidadoPor || null, ate: Date.now() + 120000 });
