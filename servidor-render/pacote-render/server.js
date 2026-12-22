@@ -39,7 +39,7 @@ const SAVE_FILE = process.env.JOGADORES_FILE || path.join(__dirname, 'jogadores.
 const TICK_MS = 100;               // 10 snapshots/segundo
 const WORLD = 378;                 // limite do mapa (±378, igual ao cliente BOUND=380)
 const MAX_FRAME = 262144; /* save na nuvem cabe numa mensagem */           // mesmo teto do cliente (NET_MAX_MSG)
-const CLASS_SPEED = { guerreiro: 6.3, patrulheiro: 7.0, duelista: 7.9, mago: 6.6, necromante: 6.6, arcano: 7.0 };
+const CLASS_SPEED = { guerreiro: 6.3, patrulheiro: 7.0, ronin: 7.5, mago: 6.6, necromante: 6.5, arcano: 7.6, druida: 6.8, pirata: 7.1, berserker: 6.5, xama: 6.7, duelista: 7.9 };
 const SPEED_TOLERANCE = 1.45;      // folga p/ bônus de velocidade legítimos
 const SPAWN = { x: 0, z: 182 };    // vila do Vale (spawn do cliente)
 const MAX_CONN = 200;              // teto total de conexões
@@ -268,6 +268,26 @@ const SPAWN_SRV = { capPerto: 8, capTotal: 40, intervalo: 2.2, aggro: 11.5, leas
 const inimigos = new Map();       // id -> monstro simulado
 let inimigoSeq = 0, spawnAcum = 0;
 const chefaoRespawn = [0, 0, 0, 0, 0, 0, 0, 0];
+/* MINI-CHEFOES (2026-12-22, mesmas coords/niveis do cliente): 1 por regiao,
+   arena/circulo proprio. Online quem manda e o servidor: eles nascem aqui,
+   confinados ao circulo, e resetam se o jogador sair. */
+const MINI_CHEFOES_SRV = [
+  { region: 0, type: 'goblin', name: 'REI GOBLIN, O SAQUEADOR-MOR', level: 70, x: -40, z: 48 },
+  { region: 1, type: 'mammoth', name: 'MAMUTE ANCESTRAL', level: 210, x: -192, z: 104 },
+  { region: 2, type: 'hydra', name: 'HIDRA DA CALDEIRA', level: 440, x: 128, z: -52 },
+  { region: 3, type: 'lich', name: 'LICH DO VÉU', level: 760, x: 84, z: -136 },
+  { region: 4, type: 'bruxaUmbral', name: 'BRUXA MÃE UMBRAL', level: 300, x: -160, z: 236 },
+  { region: 5, type: 'sphinx', name: 'ESFINGE DAS DUNAS', level: 540, x: 164, z: 240 },
+  { region: 6, type: 'yeti', name: 'YETI REI DO ABISMO', level: 780, x: -196, z: -276 },
+  { region: 7, type: 'wyvern', name: 'DRAKE DO CÉU PARTIDO', level: 920, x: 196, z: -276 }
+];
+const miniRespawn = [0, 0, 0, 0, 0, 0, 0, 0];
+/* CONFINAMENTO (igual ao cliente): chefao raio 16, mini-chefao 13.5.
+   So agride quem esta dentro do circulo; saiu/foi pra zona segura, ele
+   desiste, volta pra casa e a vida reseta. Nunca entra na zona segura. */
+const ARENA_CHEFAO_R = 16, ARENA_MINI_R = 13.5;
+function arenaRaio(e) { return e.mini ? ARENA_MINI_R : ARENA_CHEFAO_R; }
+function confinado(e) { return !!(e.boss || e.mini) && !e.inst && !e.evento && !e.raidId; }
 const codigosGrupo = new Map();   // codigo -> {partyId, donoId, ate}
 let eventoAtual = null;
 function proximoSlotEvento(t) { const slot = 20 * 60 * 1000; return Math.ceil((t + 1) / slot) * slot; }
@@ -295,10 +315,10 @@ function criarInimigo(type, x, z, opts) {
   const level = clamp(Math.floor(opts.level) || zn.lvlMin, 1, 1000);
   let escala = Math.pow(1.052, Math.min(level, 45) - 1) * Math.pow(1.034, Math.max(0, Math.min(level, 100) - 45));
   if (level > 100) escala *= Math.pow(1 + (level - 100) / 100, 1.68);
-  const hpMul = opts.boss ? (type === 'boss' ? 1.6 : 9) : (opts.elite ? 3.4 : 1); /* guardiao final online: grupo, mas sem esponja */
+  const hpMul = opts.boss ? (type === 'boss' ? 1.6 : 9) : (opts.mini ? 4.2 : (opts.elite ? 3.4 : 1)); /* guardiao final online: grupo, mas sem esponja */
   const e = {
     id: 'srv-' + (++inimigoSeq), type, x, z, homeX: x, homeZ: z, angle: Math.random() * 6.28,
-    level, region, elite: !!opts.elite, boss: !!opts.boss, bossZone: opts.bossZone !== undefined ? opts.bossZone : -1,
+    level, region, elite: !!opts.elite, boss: !!opts.boss, mini: !!opts.mini, bossZone: opts.bossZone !== undefined ? opts.bossZone : -1,
     name: opts.name || type, ranged: !!t[4],
     hp: Math.round(t[0] * escala * hpMul * 1.18), maxHp: Math.round(t[0] * escala * hpMul * 1.18),
     speed: t[1] * (0.9 + Math.random() * 0.2), dmg: t[2] * (level <= 100 ? (1 + (level - 1) * 0.10) : (10.9 * Math.pow(1 + (level - 100) / 100, 0.95))) * 1.12 * (opts.boss ? 1.25 : opts.elite ? 1.22 : 1),
@@ -314,7 +334,7 @@ function listaInimigos(para) {
     if (e.inst && (!para || para.partyId !== e.inst)) continue; // masmorra em grupo: so o grupo ve
     out.push({ id: e.id, type: e.type, x: +e.x.toFixed(2), z: +e.z.toFixed(2), angle: +e.angle.toFixed(2),
       hp: Math.ceil(e.hp), maxHp: e.maxHp, level: e.level, region: e.region,
-      elite: e.elite ? 1 : 0, boss: e.boss ? 1 : 0, name: e.name, aggro: e.aggro ? 1 : 0 });
+      elite: e.elite ? 1 : 0, boss: e.boss ? 1 : 0, mini: e.mini ? 1 : 0, name: e.name, aggro: e.aggro ? 1 : 0 });
     if (out.length >= 64) break;
   }
   return out;
@@ -336,6 +356,7 @@ function diretorSpawn(dt) {
       const a = Math.random() * Math.PI * 2, r = 20 + Math.random() * 10;  // nasce longe: sem aggro instantaneo
       const x = clamp(j.x + Math.cos(a) * r, -376, 376), z = clamp(j.z + Math.sin(a) * r, -376, 376);
       if (Math.hypot(x - SAFE.x, z - SAFE.z) < SAFE.r + 7) continue;
+      if (typeof dentroEstruturaSrv === 'function' && dentroEstruturaSrv(x, z)) continue; // arena/treino/torre/POI: sem mob dentro
       const region = regiaoSrv(x, z), zn = ZONAS_SRV[region];
       const dHome = Math.hypot(x - zn.cx, z - zn.cz);
       let dSecond = 1e12;
@@ -348,6 +369,18 @@ function diretorSpawn(dt) {
       break;                                                                // um por jogador por ciclo: sem enxame
     }
   }
+}
+function garantirMiniChefoes() {
+  const js = jogadoresOnline();
+  const nivelMax = js.reduce((m, j) => Math.max(m, j.level || 1), 0);
+  MINI_CHEFOES_SRV.forEach((def, i) => {
+    let existe = false;
+    for (const e of inimigos.values()) if (e.mini && e.region === def.region) existe = true;
+    if (!existe && nivelMax >= def.level - 25 && Date.now() >= miniRespawn[i]) {
+      criarInimigo(def.type, def.x, def.z,
+        { region: def.region, level: def.level, mini: true, bossZone: def.region, name: def.name });
+    }
+  });
 }
 function garantirChefoes() {
   // chefao so aparece quando ha jogador perto do nivel dele online
@@ -386,6 +419,7 @@ function eventoAgendado() {
 }
 function simularMundo(dt) {
   garantirChefoes();
+  garantirMiniChefoes();
   eventoAgendado();
   if (eventoAtual && Date.now() > eventoAtual.ate) eventoAtual = null;
   const js = jogadoresOnline();
@@ -403,28 +437,32 @@ function simularMundo(dt) {
     }
     const alvoSeguro = alvo && Math.hypot(alvo.x - SAFE.x, alvo.z - SAFE.z) < SAFE.r;
     const dCasa = Math.hypot(e.x - e.homeX, e.z - e.homeZ);
-    if (!e.aggro && alvo && !alvoSeguro && dAlvo < (e.boss ? 24 : SPAWN_SRV.aggro) &&
-        !(e.boss && alvo.level < e.level - 40)) { /* chefao ignora quem esta muito abaixo do nivel dele */
-      if (e.boss || (perseguidores[alvo.id] || 0) < SPAWN_SRV.perseguidores) {
+    const conf = confinado(e);
+    const alvoNaArena = alvo && Math.hypot(alvo.x - e.homeX, alvo.z - e.homeZ) <= arenaRaio(e);
+    if (!e.aggro && alvo && !alvoSeguro && dAlvo < ((e.boss || e.mini) ? 24 : SPAWN_SRV.aggro) &&
+        !(conf && !alvoNaArena) &&
+        !((e.boss || e.mini) && alvo.level < e.level - 40)) { /* chefao ignora quem esta muito abaixo do nivel dele */
+      if (e.boss || e.mini || (perseguidores[alvo.id] || 0) < SPAWN_SRV.perseguidores) {
         e.aggro = true; e.alvoId = alvo.id; e.chaseT = 0;
         perseguidores[alvo.id] = (perseguidores[alvo.id] || 0) + 1;
       }
     }
     if (e.aggro) {
       e.chaseT += dt;
-      const desistir = !alvo || alvoSeguro || dAlvo > (e.boss ? 46 : SPAWN_SRV.leashDist) ||
-        (!e.boss && dCasa > SPAWN_SRV.leashCasa) || (!e.boss && e.chaseT > SPAWN_SRV.persegueMax && dAlvo > 5);
-      if (desistir) { e.aggro = false; e.alvoId = null; e.chaseT = 0; if (e.boss) e.hp = e.maxHp; }
+      const desistir = !alvo || alvoSeguro || dAlvo > ((e.boss || e.mini) ? 40 : SPAWN_SRV.leashDist) ||
+        (conf && (!alvoNaArena || dCasa > arenaRaio(e) + 2.5)) ||
+        (!e.boss && !e.mini && dCasa > SPAWN_SRV.leashCasa) || (!e.boss && !e.mini && e.chaseT > SPAWN_SRV.persegueMax && dAlvo > 5);
+      if (desistir) { e.aggro = false; e.alvoId = null; e.chaseT = 0; if (e.boss || e.mini) e.hp = e.maxHp; }
     }
     e.atkCd -= dt;
     let vx = 0, vz = 0, andando = false;
     if (e.aggro && alvo) {
       const dx = alvo.x - e.x, dz = alvo.z - e.z, d = Math.max(0.01, dAlvo);
       e.angle = Math.atan2(dx, dz);
-      const parar = e.ranged ? 8.5 : (e.boss ? 2.6 : 1.8);
+      const parar = e.ranged ? 8.5 : ((e.boss || e.mini) ? 2.6 : 1.8);
       if (d > parar) { vx = dx / d * e.speed; vz = dz / d * e.speed; andando = true; }
       else if (e.ranged && d < 5) { vx = -dx / d * e.speed * 0.8; vz = -dz / d * e.speed * 0.8; andando = true; }
-      const alcance = e.ranged ? 11 : (e.boss ? 3.4 : 2.3);
+      const alcance = e.ranged ? 11 : ((e.boss || e.mini) ? 3.4 : 2.3);
       if (d < alcance && e.atkCd <= 0 && !alvoSeguro) {
         e.atkCd = e.ranged ? 2.1 : 1.15;
         enviar(alvo.socket, 'event', { kind: 'enemy_hit', dmg: Math.round(e.dmg), from: e.name, ranged: e.ranged ? 1 : 0 });
@@ -432,7 +470,7 @@ function simularMundo(dt) {
     } else if (dCasa > 3) {
       const dx = e.homeX - e.x, dz = e.homeZ - e.z, d = Math.max(0.01, dCasa);
       vx = dx / d * e.speed * 0.55; vz = dz / d * e.speed * 0.55; e.angle = Math.atan2(dx, dz); andando = true;
-      if (!e.boss && e.hp < e.maxHp) e.hp = Math.min(e.maxHp, e.hp + e.maxHp * 0.04 * dt);
+      if (e.hp < e.maxHp) e.hp = Math.min(e.maxHp, e.hp + e.maxHp * ((e.boss || e.mini) ? 0.08 : 0.04) * dt);
     } else {
       e.wanderT -= dt;
       if (e.wanderT <= 0) { e.wanderT = 1.5 + Math.random() * 2; e.wanderA = Math.random() * 6.28; }
@@ -442,22 +480,30 @@ function simularMundo(dt) {
     if (andando) {
       e.x = clamp(e.x + vx * dt, -376, 376);
       e.z = clamp(e.z + vz * dt, -376, 376);
+      if (conf) { /* parede invisivel do circulo: chefao/mini nunca sai da arena */
+        const hd = Math.hypot(e.x - e.homeX, e.z - e.homeZ), rr = arenaRaio(e);
+        if (hd > rr && hd > 0.01) {
+          e.x = e.homeX + (e.x - e.homeX) / hd * rr;
+          e.z = e.homeZ + (e.z - e.homeZ) / hd * rr;
+        }
+      }
       const sd = Math.hypot(e.x - SAFE.x, e.z - SAFE.z);
-      if (!e.boss && sd < SAFE.r + 1.1 && sd > 0.01) {
+      if (!e.inst && sd < SAFE.r + 1.1 && sd > 0.01) { /* zona segura: nenhum mob entra, chefao incluso */
         e.x = SAFE.x + (e.x - SAFE.x) / sd * (SAFE.r + 1.1);
         e.z = SAFE.z + (e.z - SAFE.z) / sd * (SAFE.r + 1.1);
         e.aggro = false; e.alvoId = null;
+        if (e.boss || e.mini) e.hp = e.maxHp;
       }
     }
     // longe de todo mundo e sem dono: some p/ liberar o teto (chefao fica)
-    if (!e.boss && !e.evento && dAlvo > 75) inimigos.delete(e.id);
+    if (!e.boss && !e.mini && !e.evento && !e.inst && dAlvo > 75) inimigos.delete(e.id);
   }
 }
 /* dano autoritativo: cliente manda o TIPO do golpe (intencao), o
    servidor rola o numero. dmg declarado e ignorado. Recarga por tipo
    com janela de area (o mesmo cast acerta varios alvos em 350ms). */
-const CLASS_DMG_SRV = { guerreiro: 20, patrulheiro: 15, duelista: 11.5, mago: 22, necromante: 19, arcano: 16 };
-const CLASS_RATE_SRV = { guerreiro: .48, patrulheiro: .36, duelista: .24, mago: .58, necromante: .52, arcano: .4 };
+const CLASS_DMG_SRV = { guerreiro: 20, patrulheiro: 15, ronin: 17, mago: 22, necromante: 19, arcano: 15, druida: 18, pirata: 16, berserker: 23, xama: 20, duelista: 11.5 };
+const CLASS_RATE_SRV = { guerreiro: .48, patrulheiro: .36, ronin: .33, mago: .58, necromante: .52, arcano: .33, druida: .46, pirata: .38, berserker: .55, xama: .5, duelista: .24 };
 const GOLPE_SRV = {
   basic:    { multMax: 1.35, cd: 0 },     // cd = ritmo da classe
   finisher: { multMax: 2.7,  cd: 0 },
@@ -496,6 +542,7 @@ function acertarInimigo(eu, d) {
   if (e.inst && eu.partyId !== e.inst) return; // monstro de masmorra de outro grupo
   if (Math.hypot(e.x - eu.x, e.z - eu.z) > 17) return;            // longe demais: nao acerta
   if (Math.hypot(eu.x - SAFE.x, eu.z - SAFE.z) < SAFE.r) return;  // vila segura: sem combate
+  if (confinado(e) && Math.hypot(eu.x - e.homeX, eu.z - e.homeZ) > arenaRaio(e) + 1.5) return; // fora do circulo: chefao intocavel
   const agora = Date.now();
   let dmg = danoServidor(eu, d); // d.dmg declarado NUNCA entra
   if (dmg <= 0) return;
@@ -514,9 +561,10 @@ function acertarInimigo(eu, d) {
   inimigos.delete(e.id);
   if (e.raidId && typeof raid4Concluir === 'function') raid4Concluir(e, eu);
   if (e.boss && e.bossZone >= 0) chefaoRespawn[e.bossZone] = Date.now() + 240000;
-  const ouro = Math.round((4 + e.level * 1.6) * (e.boss ? 30 : e.elite ? 6 : 1));
+  if (e.mini && e.region >= 0) miniRespawn[e.region] = Date.now() + 180000;
+  const ouro = Math.round((4 + e.level * 1.6) * (e.boss ? 30 : e.mini ? 14 : e.elite ? 6 : 1));
   broadcast('event', { kind: 'enemy_died', id: e.id, killerId: eu.id, killerName: eu.name,
-    name: e.name, type: e.type, level: e.level, region: e.region, boss: e.boss ? 1 : 0, elite: e.elite ? 1 : 0,
+    name: e.name, type: e.type, level: e.level, region: e.region, boss: e.boss ? 1 : 0, mini: e.mini ? 1 : 0, elite: e.elite ? 1 : 0,
     xp: e.xp, gold: ouro, x: +e.x.toFixed(1), z: +e.z.toFixed(1) });
   // grupo divide XP (50% p/ cada aliado perto) — XP autoritativo tambem
   if (eu.partyId) {
@@ -529,11 +577,11 @@ function acertarInimigo(eu, d) {
   }
   // abate/XP/ouro decididos aqui (nunca pelo cliente)
   const a = authDe(eu);
-  a.kills++; if (e.boss) a.bosses++;
+  a.kills++; if (e.boss || e.mini) a.bosses++;
   a.ouro = clamp(a.ouro + ouro, 0, 999999999);
   authGanharXp(eu, e.xp);
   registrarStats(eu, {});
-  pontosTemporada(eu, 1, e.boss ? 1 : 0);
+  pontosTemporada(eu, 1, (e.boss || e.mini) ? 1 : 0);
   if (eu.guild) { const g = guildaExtra(eu.guild); g.quest.kills++; }
   if (e.semanal && e.participantes) {
     for (const pid of e.participantes)
@@ -845,7 +893,7 @@ function guildaExtra(nome) {
   return g;
 }
 /* ---- 18: lista online + ir ate o amigo ---- */
-const CLS_NOMES = { guerreiro: 'Guerreiro', patrulheiro: 'Patrulheiro', duelista: 'Duelista', mago: 'Mago Arcano', necromante: 'Necromante', arcano: 'Arqueiro Arcano' };
+const CLS_NOMES = { guerreiro: 'Guerreiro', patrulheiro: 'Patrulheiro', ronin: 'Ronin do Véu', mago: 'Mago Arcano', necromante: 'Necromante', arcano: 'Caçador das Sombras', druida: 'Druida', pirata: 'Pirata', berserker: 'Berserker', xama: 'Xamã', duelista: 'Duelista' };
 function listaOnline(eu) {
   const list = jogadoresOnline().map(j => ({
     name: j.name, cls: j.cls, clsName: CLS_NOMES[j.cls] || j.cls, level: j.level,
@@ -931,30 +979,81 @@ function pvpAcertar(eu, d) {
   if (outro.pvp.hp <= 0) pvpEncerrar(eu, eu);
 }
 /* ---- 5: masmorra em grupo sincronizada ---- */
+/* 32 locais (4 por regiao/bioma) — mesmos ids, coords, tipo, nivel
+   recomendado e salas do cliente (POI_DEFS). Seletor de masmorra em
+   grupo so aceita masmorra/caverna (20); ruina/segredo sao reconhecidos
+   mas recusados com mensagem clara, nunca caem numa masmorra errada. */
 const POIS_SRV = {
-  'picos-masmorra': { name: 'Masmorra do Rei Viking', x: -208, z: -92, region: 1 },
-  'caldeira-masmorra': { name: 'Forja Subterrânea', x: 244, z: 58, region: 2 },
-  'santuario-cripta': { name: 'Cripta dos Cultistas', x: -88, z: -208, region: 3 },
-  'vale-caverna': { name: 'Caverna do Eco Verde', x: -88, z: 206, region: 0 },
-  'picos-caverna': { name: 'Caverna da Presa Antiga', x: -244, z: 58, region: 1 },
-  'caldeira-caverna': { name: 'Caverna do Rio de Lava', x: 208, z: -92, region: 2 },
-  'umbral-caverna': { name: 'Caverna dos Vaga-lumes', x: -312, z: 166, region: 4 },
-  'dunas-masmorra': { name: 'Pirâmide do Rei Escorpião', x: 312, z: 166, region: 5 },
-  'abismo-caverna': { name: 'Garganta do Leviatã', x: -312, z: -166, region: 6 },
-  'ceu-masmorra': { name: 'Catedral do Céu Partido', x: 312, z: -166, region: 7 }
+  'vale-ruinas': { name: 'Ruínas do Primeiro Moinho', x: 104, z: 140, region: 0, type: 'ruina', level: 11, rooms: 3 },
+  'vale-caverna': { name: 'Caverna do Eco Verde', x: -88, z: 206, region: 0, type: 'caverna', level: 43, rooms: 4 },
+  'vale-segredo': { name: 'Clareira das Vaga-lumes', x: 28, z: 40, region: 0, type: 'segredo', level: 75, rooms: 5 },
+  'vale-toca-goblin': { name: 'Toca do Rei Goblin', x: -40, z: 260, region: 0, type: 'masmorra', level: 106, rooms: 6 },
+  'picos-tumba-mamute': { name: 'Tumba do Mamute', x: -112, z: -24, region: 1, type: 'masmorra', level: 118, rooms: 3 },
+  'picos-caverna': { name: 'Caverna da Presa Antiga', x: -244, z: 58, region: 1, type: 'caverna', level: 177, rooms: 4 },
+  'picos-ruinas': { name: 'Ruínas do Farol Congelado', x: -98, z: 88, region: 1, type: 'ruina', level: 236, rooms: 5 },
+  'picos-masmorra': { name: 'Masmorra do Rei Viking', x: -208, z: -92, region: 1, type: 'masmorra', level: 294, rooms: 6 },
+  'caldeira-masmorra': { name: 'Forja Subterrânea', x: 244, z: 58, region: 2, type: 'masmorra', level: 306, rooms: 3 },
+  'caldeira-ruinas': { name: 'Templo das Cinzas', x: 98, z: 88, region: 2, type: 'ruina', level: 392, rooms: 4 },
+  'caldeira-caverna': { name: 'Caverna do Rio de Lava', x: 208, z: -92, region: 2, type: 'caverna', level: 478, rooms: 5 },
+  'caldeira-hidra': { name: 'Câmara da Hidra', x: 272, z: -24, region: 2, type: 'masmorra', level: 562, rooms: 6 },
+  'santuario-cripta': { name: 'Cripta dos Cultistas', x: -88, z: -208, region: 3, type: 'masmorra', level: 586, rooms: 3 },
+  'santuario-ruinas': { name: 'Ruínas do Observatório Roxo', x: 88, z: -208, region: 3, type: 'ruina', level: 708, rooms: 4 },
+  'santuario-segredo': { name: 'Jardim de Cristal Roxo', x: 58, z: -68, region: 3, type: 'segredo', level: 829, rooms: 5 },
+  'santuario-biblioteca': { name: 'Biblioteca do Lich', x: -24, z: -40, region: 3, type: 'masmorra', level: 946, rooms: 6 },
+  'umbral-bruxa': { name: 'Cabana da Bruxa Mãe', x: -200, z: 172, region: 4, type: 'masmorra', level: 172, rooms: 3 },
+  'umbral-caverna': { name: 'Caverna dos Vaga-lumes', x: -312, z: 166, region: 4, type: 'caverna', level: 244, rooms: 4 },
+  'umbral-segredo': { name: 'Clareira do Ancião', x: -166, z: 312, region: 4, type: 'segredo', level: 317, rooms: 5 },
+  'umbral-raiz': { name: 'Raiz Profunda', x: -336, z: 256, region: 4, type: 'caverna', level: 388, rooms: 6 },
+  'dunas-esfinge': { name: 'Tumba da Esfinge', x: 200, z: 172, region: 5, type: 'masmorra', level: 404, rooms: 3 },
+  'dunas-masmorra': { name: 'Pirâmide do Rei Escorpião', x: 312, z: 166, region: 5, type: 'masmorra', level: 485, rooms: 4 },
+  'dunas-templo-sol': { name: 'Templo do Sol Partido', x: 336, z: 260, region: 5, type: 'ruina', level: 566, rooms: 5 },
+  'dunas-ruinas': { name: 'Oásis Petrificado', x: 136, z: 312, region: 5, type: 'ruina', level: 644, rooms: 6 },
+  'abismo-cripta': { name: 'Cripta Glacial', x: -176, z: -208, region: 6, type: 'masmorra', level: 642, rooms: 3 },
+  'abismo-caverna': { name: 'Garganta do Leviatã', x: -312, z: -166, region: 6, type: 'caverna', level: 718, rooms: 4 },
+  'abismo-yeti': { name: 'Fenda do Yeti Rei', x: -336, z: -260, region: 6, type: 'caverna', level: 794, rooms: 5 },
+  'abismo-ruinas': { name: 'Navio Congelado', x: -136, z: -312, region: 6, type: 'ruina', level: 866, rooms: 6 },
+  'ceu-mirante': { name: 'Mirante das Nuvens', x: 176, z: -208, region: 7, type: 'segredo', level: 834, rooms: 3 },
+  'ceu-masmorra': { name: 'Catedral do Céu Partido', x: 312, z: -166, region: 7, type: 'masmorra', level: 883, rooms: 4 },
+  'ceu-ninho-drake': { name: 'Ninho do Drake Celeste', x: 336, z: -260, region: 7, type: 'masmorra', level: 932, rooms: 5 },
+  'ceu-segredo': { name: 'Jardim das Nuvens', x: 136, z: -312, region: 7, type: 'segredo', level: 978, rooms: 6 }
 };
+/* 8 torres de desafio (1/regiao) — mesmos ids/coords/nivel/andares do
+   cliente (RVL_TOWERS). A corrida da torre e local do cliente; o servidor
+   reconhece as torres p/ nao spawnar mob dentro e validar registros. */
+const TORRES_SRV = {
+  'vale': { name: 'Torre do Vale', region: 0, floors: 5, level: 10, x: 32, z: 256 },
+  'presa': { name: 'Torre da Presa', region: 1, floors: 6, level: 140, x: -256, z: -24 },
+  'caldeira': { name: 'Torre da Caldeira', region: 2, floors: 8, level: 340, x: 44, z: 20 },
+  'santuario': { name: 'Torre do Santuário', region: 3, floors: 10, level: 630, x: -92, z: -128 },
+  'umbral': { name: 'Torre Umbral', region: 4, floors: 7, level: 200, x: -276, z: 324 },
+  'dunas': { name: 'Torre das Dunas', region: 5, floors: 9, level: 440, x: 264, z: 324 },
+  'abismo': { name: 'Torre do Abismo', region: 6, floors: 11, level: 680, x: -264, z: -324 },
+  'ceu': { name: 'Torre do Céu Partido', region: 7, floors: 12, level: 860, x: 264, z: -324 }
+};
+/* areas fechadas: arena de duelo, casa da guilda, campo de treino,
+   torres e POIs — mob do mundo aberto nao spawna dentro */
+const ESTRUTURAS_SRV = [
+  { x: -58, z: 108, r: 23 }, { x: -30, z: 104, r: 15 }, { x: 64, z: 292, r: 16 },
+  ...Object.values(TORRES_SRV).map(t => ({ x: t.x, z: t.z, r: 18 })),
+  ...Object.values(POIS_SRV).map(t => ({ x: t.x, z: t.z, r: 20 }))
+];
+function dentroEstruturaSrv(x, z) {
+  for (const c of ESTRUTURAS_SRV) if (Math.hypot(x - c.x, z - c.z) < c.r) return true;
+  return false;
+}
 const masmorras = new Map(); // partyId -> {poi,wave,total,membros:Set<id>,downed:{}}
 function dungeonOnda(partyId) {
   const inst = masmorras.get(partyId); if (!inst) return;
   const zn = ZONAS_SRV[inst.poi.region];
   const membros = [...(grupos.get(partyId) || [])];
   const nivelMedio = membros.length ? clamp(Math.round(membros.reduce((a, j) => a + j.level, 0) / membros.length), 1, 1000) : zn.lvlMin;
+  const nivelOnda = clamp(Math.round((nivelMedio + (inst.poi.level || nivelMedio)) / 2), 1, 1000); // nivel do local pesa, igual ao solo
   const qtd = 3 + inst.wave + membros.length;
   for (let i = 0; i < qtd; i++) {
     const a = i / qtd * Math.PI * 2;
     const type = zn.enemies[Math.floor(Math.random() * zn.enemies.length)];
     const e = criarInimigo(type, inst.poi.x + Math.sin(a) * 9, inst.poi.z + Math.cos(a) * 9,
-      { region: inst.poi.region, level: clamp(nivelMedio + inst.wave, 1, 1000), elite: inst.wave === inst.total && i === 0 });
+      { region: inst.poi.region, level: clamp(nivelOnda + inst.wave, 1, 1000), elite: inst.wave === inst.total && i === 0 });
     e.inst = partyId; e.aggro = true;
     if (inst.wave === inst.total && i === 0) { e.name = 'GUARDIÃO DA MASMORRA'; e.hp = e.maxHp = Math.round(e.maxHp * (2 + membros.length)); }
   }
@@ -964,12 +1063,17 @@ function dungeonIniciar(eu, d) {
   if (!eu.partyId || !(grupos.get(eu.partyId) || new Set()).size)
     return enviar(eu.socket, 'error', { message: 'Forme um grupo primeiro (código de grupo ou convite).' });
   if (masmorras.has(eu.partyId)) return enviar(eu.socket, 'error', { message: 'Seu grupo já está numa masmorra.' });
-  const poi = POIS_SRV[String(d.poiId || '')] || POIS_SRV['vale-caverna'];
+  const poiId = String(d.poiId || '');
+  const poi = POIS_SRV[poiId];
+  if (!poi) return enviar(eu.socket, 'error', { message: 'Masmorra desconhecida. Atualize o jogo e tente de novo.' });
+  if (poi.type !== 'masmorra' && poi.type !== 'caverna')
+    return enviar(eu.socket, 'error', { message: poi.name + ' não é masmorra em grupo (é ' + poi.type + '). Escolha uma masmorra ou caverna.' });
   const membros = [...grupos.get(eu.partyId)];
-  masmorras.set(eu.partyId, { poi, wave: 1, total: 4, downed: {} });
+  const total = poi.rooms || 4;
+  masmorras.set(eu.partyId, { poi, poiId, wave: 1, total, downed: {} });
   membros.forEach((j, i) => {
     j.x = poi.x + (i - 1) * 2; j.z = poi.z + 6; j.ultimoSalto = Date.now();
-    enviar(j.socket, 'dungeon', { kind: 'start', name: poi.name, total: 4, x: j.x, z: j.z });
+    enviar(j.socket, 'dungeon', { kind: 'start', name: poi.name, poiId, level: poi.level, total, x: j.x, z: j.z });
   });
   dungeonOnda(eu.partyId);
   broadcast('chat', { from: 'Reinos', channel: 'geral', text: '🏰 Grupo de ' + eu.name + ' entrou em ' + poi.name + '!' }, eu.socket);
@@ -1003,7 +1107,7 @@ function dungeonTick() {
     if (restantes === 0) {
       if (inst.wave >= inst.total) {
         for (const m of membros) {
-          const premio = 300 + m.level * 20;
+          const premio = 300 + Math.round(((inst.poi.level || m.level) + m.level) / 2) * 20;
           const am = authDe(m); am.ouro = clamp(am.ouro + premio, 0, 999999999);
           enviar(m.socket, 'dungeon', { kind: 'complete', gold: premio, gems: 8 });
         }
@@ -2166,7 +2270,7 @@ const servidor = http.createServer((req, res) => {
     if (rota === '/ranking') return res.end(JSON.stringify({ online, ranking: rankingTop(), season: seasonAtual() }));
     if (rota === '/online') return res.end(JSON.stringify({ online,
       players: jogadoresOnline().map(j => ({ name: j.name, level: j.level, cls: j.cls })) }));
-    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-22-protocolos-novos', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
+    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-22-confinamento-32pois', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Reinos Voxel — servidor multiplayer online. Jogadores: ' + online);
@@ -2227,7 +2331,7 @@ servidor.on('upgrade', (req, socket) => {
       // declarar nivel alto no hello nao vira nivel alto online
       authSemear(eu, salvo, ch);
       authEquipamento(eu, ch);
-      const hpBaseCls = { guerreiro: 185, patrulheiro: 122, duelista: 132, mago: 112, necromante: 118, arcano: 126 }[eu.cls] || 130;
+      const hpBaseCls = { guerreiro: 185, patrulheiro: 122, ronin: 152, mago: 112, necromante: 118, arcano: 140, druida: 150, pirata: 145, berserker: 212, xama: 134, duelista: 132 }[eu.cls] || 130;
       const maxHpTeto = Math.round((hpBaseCls + 8 * Math.max(0, eu.level - 1) + (eu.equipHp || 0) + 600) * 1.6);
       eu.maxHp = clamp(Math.floor(+ch.maxHp) || hpBaseCls, 1, maxHpTeto);
       eu.hp = clamp(Math.floor(+ch.hp) || eu.maxHp, 0, eu.maxHp);
@@ -2311,7 +2415,7 @@ servidor.on('upgrade', (req, socket) => {
           eu.armorCol = d.armorCol === null ? null : clamp(Math.round(d.armorCol), 0, 16777215);
         // null/ausente NAO vira 0/1: so atualiza com numero valido
         if (d.maxHp != null && Number.isFinite(+d.maxHp) && +d.maxHp > 0) {
-          const hpBaseCls = { guerreiro: 185, patrulheiro: 122, duelista: 132, mago: 112, necromante: 118, arcano: 126 }[eu.cls] || 130;
+          const hpBaseCls = { guerreiro: 185, patrulheiro: 122, ronin: 152, mago: 112, necromante: 118, arcano: 140, druida: 150, pirata: 145, berserker: 212, xama: 134, duelista: 132 }[eu.cls] || 130;
           const teto = Math.round((hpBaseCls + 8 * Math.max(0, eu.level - 1) + (eu.equipHp || 0) + 600) * 1.6);
           eu.maxHp = clamp(Math.floor(+d.maxHp), 1, teto);
         }
