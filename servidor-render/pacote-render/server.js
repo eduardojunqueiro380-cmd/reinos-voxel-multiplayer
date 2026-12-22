@@ -156,19 +156,19 @@ function enviar(socket, t, d) {
 function broadcast(t, d, exceto) {
   for (const [s, j] of clientes) if (j.id && s !== exceto) enviar(s, t, d);
 }
-function snapshot() {
+function snapshot(para) {
   const players = [];
   for (const j of clientes.values()) {
     if (!j.id) continue;
     players.push({
-      id: j.id, name: j.name, cls: j.cls, guild: j.guild || '',
+      id: j.id, name: j.name, cls: j.cls, guild: j.guild || '', title: j.title || '',
       x: +j.x.toFixed(2), z: +j.z.toFixed(2), angle: +j.angle.toFixed(3),
       level: j.level, hp: j.hp, maxHp: j.maxHp,
       attack: !!j.flags.attack, block: !!j.flags.block, skill: !!j.flags.skill,
       ult: !!j.flags.ult, dash: !!j.flags.dash, jump: !!j.flags.jump, emote: !!j.flags.emote
     });
   }
-  return { players, enemies: listaInimigos(), nextEventAt: proximoEventoEm, eventName: eventoAtual ? eventoAtual.nome : null };
+  return { players, enemies: listaInimigos(para), nextEventAt: proximoEventoEm, eventName: eventoAtual ? eventoAtual.nome : null };
 }
 function estadoGrupo(partyId) {
   const membros = [...(grupos.get(partyId) || [])].map(j => ({ id: j.id, name: j.name, level: j.level, cls: j.cls, hp: j.hp, maxHp: j.maxHp }));
@@ -266,9 +266,10 @@ function criarInimigo(type, x, z, opts) {
   inimigos.set(e.id, e);
   return e;
 }
-function listaInimigos() {
+function listaInimigos(para) {
   const out = [];
   for (const e of inimigos.values()) {
+    if (e.inst && (!para || para.partyId !== e.inst)) continue; // masmorra em grupo: so o grupo ve
     out.push({ id: e.id, type: e.type, x: +e.x.toFixed(2), z: +e.z.toFixed(2), angle: +e.angle.toFixed(2),
       hp: Math.ceil(e.hp), maxHp: e.maxHp, level: e.level, region: e.region,
       elite: e.elite ? 1 : 0, boss: e.boss ? 1 : 0, name: e.name, aggro: e.aggro ? 1 : 0 });
@@ -407,11 +408,21 @@ function acertarInimigo(eu, d) {
   eu.ultimoHit = agora;
   const e = inimigos.get(String(d.id || ''));
   if (!e) return;
+  if (e.inst && eu.partyId !== e.inst) return; // monstro de masmorra de outro grupo
   if (Math.hypot(e.x - eu.x, e.z - eu.z) > 17) return;            // longe demais: nao acerta
   if (Math.hypot(eu.x - SAFE.x, eu.z - SAFE.z) < SAFE.r) return;  // vila segura: sem combate
   const teto = 1500 + eu.level * 350;
-  const dmg = clamp(Math.round(+d.dmg) || 0, 0, teto);
+  let dmg = clamp(Math.round(+d.dmg) || 0, 0, teto);
   if (dmg <= 0) return;
+  // mecanica de chefao: escudo enquanto houver lacaios vivos por perto
+  if (e.boss) {
+    let lacaios = 0;
+    for (const o of inimigos.values()) if (o !== e && !o.boss && !o.inst && Math.hypot(o.x - e.x, o.z - e.z) < 22) lacaios++;
+    if (lacaios >= 2) dmg = Math.max(1, Math.round(dmg * 0.2));
+    if (!e.aggroDesde) e.aggroDesde = agora;
+    if (!e.enfurecido && agora - e.aggroDesde > 150000) { e.enfurecido = true; e.speed *= 1.22; e.dmg *= 1.25; }
+  }
+  if (e.semanal && e.participantes) e.participantes.add(eu.id);
   e.hp -= dmg;
   e.aggro = true; e.alvoId = eu.id; e.chaseT = 0;
   if (e.hp > 0) return;
@@ -431,6 +442,13 @@ function acertarInimigo(eu, d) {
   }
   const st = statsRank[eu.id] || {};
   registrarStats(eu, { kills: (st.kills || 0) + 1, bosses: (st.bosses || 0) + (e.boss ? 1 : 0) });
+  pontosTemporada(eu, 1, e.boss ? 1 : 0);
+  if (eu.guild) { const g = guildaExtra(eu.guild); g.quest.kills++; }
+  if (e.semanal && e.participantes) {
+    for (const pid of e.participantes)
+      for (const j of clientes.values()) if (j.id === pid) enviar(j.socket, 'event', { kind: 'weekly_reward' });
+    if (chefeSemanal === e) chefeSemanal = null;
+  }
   salvar();
 }
 /* ---- contas, nuvem, ranking, codigo de grupo ---- */
@@ -503,6 +521,11 @@ function nuvemGuardar(eu, d) {
       message: 'A nuvem tem um save mais novo (' + new Date(atual.savedAt).toLocaleString('pt-BR') + '). Baixe ele antes.' });
   }
   nuvem[chave] = { save, savedAt, level: clamp(Math.floor(+parsed.level) || 1, 1, 100), cls: String(parsed.cls).slice(0, 20) };
+  if (!nuvemVersoes[chave]) nuvemVersoes[chave] = [];
+  if (!nuvemVersoes[chave].length || nuvemVersoes[chave][0].savedAt !== savedAt) {
+    nuvemVersoes[chave].unshift({ save, savedAt, level: nuvem[chave].level, cls: nuvem[chave].cls });
+    nuvemVersoes[chave] = nuvemVersoes[chave].slice(0, 5);
+  }
   salvar();
   enviar(eu.socket, 'cloud', { ok: 1, savedAt, level: nuvem[chave].level, cls: nuvem[chave].cls });
 }
@@ -524,6 +547,7 @@ function registrarStats(eu, d) {
     power: Math.max(atual.power || 0, num(d.power, 1000000, atual.power)),
     updatedAt: Date.now()
   };
+  if (eu.level >= 5 && eu.convidadoPor) conviteRecompensa(eu);
 }
 function rankingTop() {
   return Object.values(statsRank)
@@ -558,9 +582,348 @@ function codigoGrupoEntrar(eu, d) {
   broadcast('chat', { from: 'Reinos', channel: 'geral', text: eu.name + ' entrou num grupo pelo código.' }, eu.socket);
 }
 
+
+/* =====================================================================
+   PRO COMPLETA (2026-12-21): lista online/ir ate amigo, arena PvP,
+   masmorra em grupo sincronizada, chefe mundial semanal (sab 19h),
+   guilda completa (mural/missao/ranking), ranking de temporada,
+   convite de amigo, telemetria anonima agregada, nuvem versionada,
+   reconexao suave (graca de 120s) e mecanicas de chefao no servidor.
+   Tudo aditivo e compativel com clientes antigos.
+   ===================================================================== */
+let guildasExtra = {};    // nome -> {mural:[{from,text,at}], quest:{week,kills,goal}}
+let temporada = {};       // season -> {charId:{name,level,kills,bosses,points}}
+let convitesAmigo = {};   // codigo -> {donoId, donoNome, usados:[charId]}
+let telemetria = {};      // kind:region -> contador (so agregados, sem id)
+let nuvemVersoes = {};    // chave -> [{save,savedAt,level,cls}] (max 5)
+try {
+  const bruto2 = JSON.parse(fs.readFileSync(SAVE_FILE, 'utf8')) || {};
+  if (bruto2.__v2) {
+    guildasExtra = bruto2.guildasExtra || {};
+    temporada = bruto2.temporada || {};
+    convitesAmigo = bruto2.convitesAmigo || {};
+    telemetria = bruto2.telemetria || {};
+    nuvemVersoes = bruto2.nuvemVersoes || {};
+  }
+} catch {}
+const _salvarProPrev = salvar;
+salvar = function () {
+  // mesmo arquivo, campos novos ao lado dos antigos (compativel)
+  if (salvando) { salvarPendente = true; return; }
+  salvando = true;
+  const tmp = SAVE_FILE + '.tmp';
+  fs.writeFile(tmp, JSON.stringify({ __v2: 1, chars: salvos, contas, nuvem, stats: statsRank,
+    guildasExtra, temporada, convitesAmigo, telemetria, nuvemVersoes }), (err) => {
+    const fim = () => { salvando = false; if (salvarPendente) { salvarPendente = false; salvar(); } };
+    if (!err) fs.rename(tmp, SAVE_FILE, fim); else fim();
+  });
+};
+function seasonAtual() { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0'); }
+function semanaAtual() {
+  const d = new Date(); const jan = new Date(d.getFullYear(), 0, 1);
+  return d.getFullYear() + '-S' + Math.ceil((((d - jan) / 86400000) + jan.getDay() + 1) / 7);
+}
+function pontosTemporada(eu, kills, bosses) {
+  const s = seasonAtual();
+  if (!temporada[s]) temporada[s] = {};
+  const reg = temporada[s][eu.id] || { name: eu.name, level: eu.level, kills: 0, bosses: 0, points: 0 };
+  reg.name = eu.name; reg.level = Math.max(reg.level || 0, eu.level);
+  reg.kills += kills || 0; reg.bosses += bosses || 0;
+  reg.points += (kills || 0) * 1 + (bosses || 0) * 50;
+  temporada[s][eu.id] = reg;
+}
+function guildaExtra(nome) {
+  if (!guildasExtra[nome]) guildasExtra[nome] = { mural: [], quest: { week: semanaAtual(), kills: 0, goal: 300 } };
+  const g = guildasExtra[nome];
+  if (g.quest.week !== semanaAtual()) g.quest = { week: semanaAtual(), kills: 0, goal: 300 };
+  return g;
+}
+/* ---- 18: lista online + ir ate o amigo ---- */
+const CLS_NOMES = { guerreiro: 'Guerreiro', patrulheiro: 'Patrulheiro', duelista: 'Duelista', mago: 'Mago Arcano' };
+function listaOnline(eu) {
+  const list = jogadoresOnline().map(j => ({
+    name: j.name, cls: j.cls, clsName: CLS_NOMES[j.cls] || j.cls, level: j.level,
+    guild: j.guild || '', title: j.title || '',
+    regionName: ['Vale Lúmen', 'Picos Gélidos', 'Caldeira', 'Santuário Roxo'][regiaoSrv(j.x, j.z)]
+  }));
+  enviar(eu.socket, 'online', { list });
+}
+function teleportAmigo(eu, d) {
+  const agora = Date.now();
+  if (agora - (eu.ultimoTeleport || 0) < 30000) return enviar(eu.socket, 'error', { message: 'Espere um pouco p/ ir até outro amigo (30s).' });
+  const alvo = porNome.get(String(d.targetName || '').toLowerCase());
+  if (!alvo || alvo === eu) return enviar(eu.socket, 'error', { message: 'Amigo não está online.' });
+  if (eu.pvp || alvo.pvp) return enviar(eu.socket, 'error', { message: 'Não dá p/ teleportar durante duelo.' });
+  eu.ultimoTeleport = agora; eu.ultimoSalto = agora;
+  eu.x = clamp(alvo.x + 2.5, -WORLD, WORLD); eu.z = clamp(alvo.z + 2.5, -WORLD, WORLD);
+  enviar(eu.socket, 'event', { kind: 'teleport', x: eu.x, z: eu.z, name: alvo.name });
+  enviar(alvo.socket, 'chat', { from: 'Reinos', channel: 'geral', text: eu.name + ' chegou perto de você!' });
+}
+/* ---- 7: arena PvP amistosa ---- */
+const ARENA = { x: -262, z: 262 };
+function pvpConvidar(eu, d) {
+  const agora = Date.now();
+  if (agora - (eu.ultimoConvite || 0) < 3000) return;
+  eu.ultimoConvite = agora;
+  const alvo = porNome.get(String(d.targetName || '').toLowerCase());
+  if (!alvo || alvo === eu) return enviar(eu.socket, 'error', { message: 'Jogador não encontrado online.' });
+  if (eu.pvp || alvo.pvp) return enviar(eu.socket, 'error', { message: 'Alguém já está em duelo.' });
+  alvo.pvpConvite = { de: eu.id, ate: agora + INVITE_TTL_MS };
+  enviar(alvo.socket, 'pvp', { kind: 'invite', from: eu.name });
+}
+function pvpAceitar(eu) {
+  const conv = eu.pvpConvite; eu.pvpConvite = null;
+  if (!conv || conv.ate < Date.now()) return enviar(eu.socket, 'error', { message: 'Convite de duelo expirado.' });
+  let outro = null;
+  for (const j of clientes.values()) if (j.id === conv.de) outro = j;
+  if (!outro || outro.pvp || eu.pvp) return enviar(eu.socket, 'error', { message: 'Duelo não está mais disponível.' });
+  const hpDuelo = 1000;
+  eu.pvp = { oppId: outro.id, hp: hpDuelo, volta: { x: eu.x, z: eu.z } };
+  outro.pvp = { oppId: eu.id, hp: hpDuelo, volta: { x: outro.x, z: outro.z } };
+  eu.x = ARENA.x - 4; eu.z = ARENA.z; outro.x = ARENA.x + 4; outro.z = ARENA.z;
+  eu.ultimoSalto = outro.ultimoSalto = Date.now();
+  enviar(eu.socket, 'pvp', { kind: 'start', oppName: outro.name, x: eu.x, z: eu.z, oppX: outro.x, oppZ: outro.z, hp: hpDuelo });
+  enviar(outro.socket, 'pvp', { kind: 'start', oppName: eu.name, x: outro.x, z: outro.z, oppX: eu.x, oppZ: eu.z, hp: hpDuelo });
+  broadcast('chat', { from: 'Reinos', channel: 'geral', text: '⚔ Duelo amistoso: ' + eu.name + ' × ' + outro.name + '!' });
+}
+function pvpEncerrar(eu, vencedor) {
+  let outro = null;
+  for (const j of clientes.values()) if (eu.pvp && j.id === eu.pvp.oppId) outro = j;
+  const voltaEu = eu.pvp && eu.pvp.volta, voltaOutro = outro && outro.pvp && outro.pvp.volta;
+  eu.pvp = null; if (outro) outro.pvp = null;
+  if (voltaEu) { eu.x = voltaEu.x; eu.z = voltaEu.z; eu.ultimoSalto = Date.now(); }
+  if (outro && voltaOutro) { outro.x = voltaOutro.x; outro.z = voltaOutro.z; outro.ultimoSalto = Date.now(); }
+  enviar(eu.socket, 'pvp', { kind: 'end', won: vencedor === eu ? 1 : 0 });
+  if (outro) enviar(outro.socket, 'pvp', { kind: 'end', won: vencedor === outro ? 1 : 0 });
+  if (vencedor) broadcast('chat', { from: 'Reinos', channel: 'geral', text: '🏆 ' + vencedor.name + ' venceu o duelo amistoso!' });
+}
+function pvpAcertar(eu, d) {
+  if (!eu.pvp) return;
+  const agora = Date.now();
+  if (agora - (eu.ultimoHit || 0) < 120) return;
+  eu.ultimoHit = agora;
+  let outro = null;
+  for (const j of clientes.values()) if (j.id === eu.pvp.oppId) outro = j;
+  if (!outro || !outro.pvp) { pvpEncerrar(eu, eu); return; }
+  if (Math.hypot(outro.x - eu.x, outro.z - eu.z) > 14) return;
+  const dmg = clamp(Math.round(+d.dmg) || 0, 0, 220); // HP igualado: teto justo
+  if (dmg <= 0) return;
+  outro.pvp.hp -= dmg;
+  enviar(eu.socket, 'pvp', { kind: 'hp', myHp: Math.max(0, eu.pvp.hp), oppHp: Math.max(0, outro.pvp.hp), oppX: outro.x, oppZ: outro.z });
+  enviar(outro.socket, 'pvp', { kind: 'hp', myHp: Math.max(0, outro.pvp.hp), oppHp: Math.max(0, eu.pvp.hp), oppX: eu.x, oppZ: eu.z });
+  if (outro.pvp.hp <= 0) pvpEncerrar(eu, eu);
+}
+/* ---- 5: masmorra em grupo sincronizada ---- */
+const POIS_SRV = {
+  'picos-masmorra': { name: 'Masmorra do Rei Viking', x: -208, z: -92, region: 1 },
+  'caldeira-masmorra': { name: 'Forja Subterrânea', x: 244, z: 58, region: 2 },
+  'santuario-cripta': { name: 'Cripta dos Cultistas', x: -88, z: -208, region: 3 },
+  'vale-caverna': { name: 'Caverna do Eco Verde', x: -88, z: 206, region: 0 },
+  'picos-caverna': { name: 'Caverna da Presa Antiga', x: -244, z: 58, region: 1 },
+  'caldeira-caverna': { name: 'Caverna do Rio de Lava', x: 208, z: -92, region: 2 }
+};
+const masmorras = new Map(); // partyId -> {poi,wave,total,membros:Set<id>,downed:{}}
+function dungeonOnda(partyId) {
+  const inst = masmorras.get(partyId); if (!inst) return;
+  const zn = ZONAS_SRV[inst.poi.region];
+  const membros = [...(grupos.get(partyId) || [])];
+  const nivelMedio = membros.length ? clamp(Math.round(membros.reduce((a, j) => a + j.level, 0) / membros.length), 1, 100) : zn.lvlMin;
+  const qtd = 3 + inst.wave + membros.length;
+  for (let i = 0; i < qtd; i++) {
+    const a = i / qtd * Math.PI * 2;
+    const type = zn.enemies[Math.floor(Math.random() * zn.enemies.length)];
+    const e = criarInimigo(type, inst.poi.x + Math.sin(a) * 9, inst.poi.z + Math.cos(a) * 9,
+      { region: inst.poi.region, level: clamp(nivelMedio + inst.wave, 1, 100), elite: inst.wave === inst.total && i === 0 });
+    e.inst = partyId; e.aggro = true;
+    if (inst.wave === inst.total && i === 0) { e.name = 'GUARDIÃO DA MASMORRA'; e.hp = e.maxHp = Math.round(e.maxHp * (2 + membros.length)); }
+  }
+  for (const j of membros) enviar(j.socket, 'dungeon', { kind: 'wave', wave: inst.wave, total: inst.total });
+}
+function dungeonIniciar(eu, d) {
+  if (!eu.partyId || !(grupos.get(eu.partyId) || new Set()).size)
+    return enviar(eu.socket, 'error', { message: 'Forme um grupo primeiro (código de grupo ou convite).' });
+  if (masmorras.has(eu.partyId)) return enviar(eu.socket, 'error', { message: 'Seu grupo já está numa masmorra.' });
+  const poi = POIS_SRV[String(d.poiId || '')] || POIS_SRV['vale-caverna'];
+  const membros = [...grupos.get(eu.partyId)];
+  masmorras.set(eu.partyId, { poi, wave: 1, total: 4, downed: {} });
+  membros.forEach((j, i) => {
+    j.x = poi.x + (i - 1) * 2; j.z = poi.z + 6; j.ultimoSalto = Date.now();
+    enviar(j.socket, 'dungeon', { kind: 'start', name: poi.name, total: 4, x: j.x, z: j.z });
+  });
+  dungeonOnda(eu.partyId);
+  broadcast('chat', { from: 'Reinos', channel: 'geral', text: '🏰 Grupo de ' + eu.name + ' entrou em ' + poi.name + '!' }, eu.socket);
+}
+function dungeonTick() {
+  for (const [partyId, inst] of [...masmorras]) {
+    const membros = [...(grupos.get(partyId) || [])];
+    if (!membros.length) {
+      for (const e of [...inimigos.values()]) if (e.inst === partyId) inimigos.delete(e.id);
+      masmorras.delete(partyId); continue;
+    }
+    // caidos: hp<=0 vira downed por 30s; todos caidos = falha
+    let vivos = 0;
+    for (const j of membros) {
+      if (j.hp > 0) { vivos++; delete inst.downed[j.id]; }
+      else if (!inst.downed[j.id]) {
+        inst.downed[j.id] = Date.now() + 30000;
+        for (const m of membros) enviar(m.socket, 'dungeon', { kind: 'downed', name: j.name });
+      } else if (Date.now() > inst.downed[j.id]) {
+        j.hp = Math.round(j.maxHp * 0.3); delete inst.downed[j.id]; vivos++;
+        enviar(j.socket, 'dungeon', { kind: 'revived', name: j.name, self: 1 });
+      }
+    }
+    if (!vivos) {
+      for (const e of [...inimigos.values()]) if (e.inst === partyId) inimigos.delete(e.id);
+      for (const m of membros) enviar(m.socket, 'dungeon', { kind: 'fail', message: 'O grupo inteiro caiu.' });
+      masmorras.delete(partyId); continue;
+    }
+    let restantes = 0;
+    for (const e of inimigos.values()) if (e.inst === partyId) restantes++;
+    if (restantes === 0) {
+      if (inst.wave >= inst.total) {
+        for (const m of membros) enviar(m.socket, 'dungeon',
+          { kind: 'complete', gold: 300 + m.level * 20, gems: 8 });
+        masmorras.delete(partyId);
+      } else { inst.wave++; dungeonOnda(partyId); }
+    }
+  }
+}
+function dungeonReviver(eu) {
+  const inst = eu.partyId && masmorras.get(eu.partyId);
+  if (!inst) return enviar(eu.socket, 'error', { message: 'Nenhuma masmorra em grupo ativa.' });
+  for (const j of grupos.get(eu.partyId) || []) {
+    if (j !== eu && inst.downed[j.id] && Math.hypot(j.x - eu.x, j.z - eu.z) < 7) {
+      j.hp = Math.round(j.maxHp * 0.5); delete inst.downed[j.id];
+      for (const m of grupos.get(eu.partyId)) enviar(m.socket, 'dungeon', { kind: 'revived', name: j.name, self: m === j ? 1 : 0 });
+      return;
+    }
+  }
+  enviar(eu.socket, 'error', { message: 'Nenhum aliado caído perto de você.' });
+}
+/* ---- 6: chefe mundial semanal (sabado 19h) ---- */
+let chefeSemanal = null, chefeSemanalSemana = '';
+function proximoSabado19() {
+  const agora = new Date(); const alvo = new Date(agora);
+  alvo.setHours(19, 0, 0, 0);
+  let dias = (6 - agora.getDay() + 7) % 7;
+  if (dias === 0 && agora >= alvo) dias = 7;
+  alvo.setDate(alvo.getDate() + dias);
+  return alvo.getTime();
+}
+function chefeSemanalTick() {
+  const agora = new Date();
+  const ativo = agora.getDay() === 6 && agora.getHours() === 19;
+  if (ativo && chefeSemanalSemana !== semanaAtual()) {
+    chefeSemanalSemana = semanaAtual();
+    const js = jogadoresOnline();
+    const nivel = js.length ? clamp(Math.round(js.reduce((a, j) => a + j.level, 0) / js.length) + 5, 15, 100) : 30;
+    chefeSemanal = criarInimigo(nivel >= 45 ? 'golem' : 'orc', 0, 104,
+      { region: 0, level: nivel, elite: true, evento: true, name: '👑 CHEFE MUNDIAL SEMANAL' });
+    chefeSemanal.hp = chefeSemanal.maxHp = Math.round(chefeSemanal.maxHp * (6 + js.length * 2));
+    chefeSemanal.semanal = true; chefeSemanal.participantes = new Set();
+    broadcast('weekly_boss', { active: 1, nextAt: proximoSabado19() });
+    broadcast('chat', { from: 'Reinos', channel: 'geral', text: '👑 CHEFE MUNDIAL SEMANAL surgiu ao sul da vila! Todos juntos!' });
+  }
+  if (!ativo && chefeSemanal) { inimigos.delete(chefeSemanal.id); chefeSemanal = null; }
+}
+/* ---- 19/20: guilda completa + temporada ---- */
+function guildInfoEnviar(eu) {
+  if (!eu.guild) return enviar(eu.socket, 'guild_info', { name: null, mural: [], quest: { kills: 0, goal: 300, done: 0 }, ranking: [] });
+  const g = guildaExtra(eu.guild);
+  const membros = [];
+  for (const [id, s] of Object.entries(salvos)) if (s && s.guild === eu.guild) {
+    const st = statsRank[id] || {};
+    membros.push({ name: s.name, level: st.level || s.level || 1, power: st.power || 0, kills: st.kills || 0 });
+  }
+  membros.sort((a, b) => b.power - a.power);
+  enviar(eu.socket, 'guild_info', {
+    name: eu.guild, mural: g.mural.slice(-12),
+    quest: { kills: g.quest.kills, goal: g.quest.goal, done: g.quest.kills >= g.quest.goal ? 1 : 0 },
+    ranking: membros.slice(0, 15)
+  });
+}
+function guildMuralPostar(eu, d) {
+  if (!eu.guild) return enviar(eu.socket, 'error', { message: 'Você não está em uma guilda.' });
+  const agora = Date.now();
+  if (agora - (eu.ultimoMural || 0) < 5000) return;
+  eu.ultimoMural = agora;
+  const bruto = cleanText(d.text, 120);
+  if (!bruto) return;
+  const text = moderarChat(bruto);
+  if (text === null) return enviar(eu.socket, 'error', { message: 'Links e telefones não passam no mural.' });
+  const g = guildaExtra(eu.guild);
+  g.mural.push({ from: eu.name, text, at: agora });
+  if (g.mural.length > 40) g.mural = g.mural.slice(-40);
+  salvar();
+  for (const j of clientes.values()) if (j.id && j.guild === eu.guild) guildInfoEnviar(j);
+}
+function seasonEnviar(eu) {
+  const s = seasonAtual();
+  const regs = temporada[s] || {};
+  const list = Object.values(regs).sort((a, b) => b.points - a.points).slice(0, 20);
+  const fim = new Date(); fim.setMonth(fim.getMonth() + 1, 1); fim.setHours(0, 0, 0, 0);
+  enviar(eu.socket, 'season', { season: s, endsInDays: Math.max(1, Math.ceil((fim - Date.now()) / 86400000)), list });
+}
+/* ---- 27: convite de amigo ---- */
+function conviteAmigo(eu, d) {
+  const codigo = String(d.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+  if (codigo.length < 6) return enviar(eu.socket, 'invite_info', { ok: 0, message: 'Código inválido.' });
+  // registra o codigo do proprio jogador quando ele manda o dele via stats? fluxo:
+  // quem convida registra ao conectar (hello com inviteCode); aqui valida o uso.
+  const reg = convitesAmigo[codigo];
+  if (!reg) return enviar(eu.socket, 'invite_info', { ok: 0, message: 'Código não encontrado. Peça pro amigo conectar uma vez p/ registrar.' });
+  if (reg.donoId === eu.id) return enviar(eu.socket, 'invite_info', { ok: 0, message: 'Esse é o seu próprio código.' });
+  if (reg.usados.includes(eu.id)) return enviar(eu.socket, 'invite_info', { ok: 0, message: 'Você já usou um convite.' });
+  if (Object.values(convitesAmigo).some(r => r.usados.includes(eu.id)))
+    return enviar(eu.socket, 'invite_info', { ok: 0, message: 'Você já entrou por um convite.' });
+  reg.usados.push(eu.id);
+  eu.convidadoPor = codigo;
+  salvar();
+  enviar(eu.socket, 'invite_info', { ok: 1, code: codigo, message: 'Convite de ' + reg.donoNome + ' aceito! Chegue ao nível 5 p/ os dois ganharem.' });
+  if (eu.level >= 5) conviteRecompensa(eu);
+}
+function conviteRecompensa(eu) {
+  const codigo = eu.convidadoPor;
+  if (!codigo || eu.convitePago) return;
+  const reg = convitesAmigo[codigo]; if (!reg) return;
+  eu.convitePago = true;
+  enviar(eu.socket, 'event', { kind: 'invite_reward' });
+  for (const j of clientes.values()) if (j.id === reg.donoId) enviar(j.socket, 'event', { kind: 'invite_reward' });
+  salvar();
+}
+/* ---- 30: telemetria anonima agregada ---- */
+function telemetriaRegistrar(eu, d) {
+  const kind = ['morte', 'chefao', 'masmorra'].includes(d.kind) ? d.kind : null;
+  if (!kind) return;
+  const chave = kind + ':' + clamp(Math.floor(+d.region) || 0, 0, 3);
+  telemetria[chave] = (telemetria[chave] || 0) + 1;
+}
+/* ---- 31: nuvem versionada ---- */
+function nuvemVersoesEnviar(eu) {
+  const lista = (nuvemVersoes[chaveNuvem(eu)] || []).map(v => ({ savedAt: v.savedAt, level: v.level, cls: v.cls }));
+  enviar(eu.socket, 'cloud_versions', { list: lista });
+}
+function nuvemRestaurar(eu, d) {
+  const lista = nuvemVersoes[chaveNuvem(eu)] || [];
+  const v = lista[clamp(Math.floor(+d.index) || 0, 0, lista.length - 1)];
+  if (!v) return enviar(eu.socket, 'error', { message: 'Versão não encontrada.' });
+  enviar(eu.socket, 'cloud_save', { save: v.save, savedAt: v.savedAt, level: v.level, cls: v.cls });
+}
+/* ---- 22: reconexao suave (graca) ---- */
+const sessoesGraca = new Map(); // characterId -> {partyId, guild, x, z, ate}
+setInterval(() => { dungeonTick(); chefeSemanalTick(); }, 1000);
+
 const servidor = http.createServer((req, res) => {
   let online = 0;
   for (const j of clientes.values()) if (j.id) online++;
+  const rota = (req.url || '/').split('?')[0];
+  if (rota === '/ranking' || rota === '/online' || rota === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
+    if (rota === '/ranking') return res.end(JSON.stringify({ online, ranking: rankingTop(), season: seasonAtual() }));
+    if (rota === '/online') return res.end(JSON.stringify({ online,
+      players: jogadoresOnline().map(j => ({ name: j.name, level: j.level, cls: j.cls })) }));
+    return res.end(JSON.stringify({ ok: true, online, nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
+  }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Reinos Voxel — servidor multiplayer online. Jogadores: ' + online);
 });
@@ -626,6 +989,19 @@ servidor.on('upgrade', (req, socket) => {
       if (salvo && Number.isFinite(salvo.x)) { eu.x = clamp(salvo.x, -WORLD, WORLD); eu.z = clamp(salvo.z, -WORLD, WORLD); }
       else if (Number.isFinite(+ch.x)) { eu.x = clamp(+ch.x, -WORLD, WORLD); eu.z = clamp(+ch.z, -WORLD, WORLD); }
       eu.guild = (salvo && cleanName(salvo.guild)) || null;
+      eu.title = typeof ch.title === 'string' ? ch.title.replace(/[<>&"'`]/g, '').slice(0, 28) : '';
+      const codConvite = String(d.inviteCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+      if (codConvite.length === 6 && !convitesAmigo[codConvite])
+        convitesAmigo[codConvite] = { donoId: charId, donoNome: eu.name, usados: [] };
+      const graca = sessoesGraca.get(charId);
+      if (graca && graca.ate > Date.now()) {
+        if (graca.guild && !eu.guild) eu.guild = graca.guild;
+        if (graca.partyId && grupos.has(graca.partyId) && grupos.get(graca.partyId).size < PARTY_MAX) {
+          eu.partyId = graca.partyId; grupos.get(graca.partyId).add(eu);
+        }
+        eu.convidadoPor = graca.convidadoPor || null;
+      }
+      sessoesGraca.delete(charId);
       porNome.set(eu.name.toLowerCase(), eu);
       // reivindica/atualiza o registro (hash do token, nunca o token)
       salvos[eu.id] = {
@@ -646,6 +1022,7 @@ servidor.on('upgrade', (req, socket) => {
       broadcast('chat', { from: 'Reinos', channel: 'geral', text: eu.name + ' entrou nos Reinos.' }, socket);
       enviar(socket, 'snapshot', snapshot());
       if (eu.guild) avisarGuilda(eu.guild);
+      if (eu.partyId) avisarGrupo(eu.partyId);
       return;
     }
     if (!eu.id) return; // tudo o resto exige hello primeiro
@@ -823,6 +1200,23 @@ servidor.on('upgrade', (req, socket) => {
       case 'ranking_get': enviar(socket, 'ranking', { list: rankingTop() }); break;
       case 'party_code_create': codigoGrupoCriar(eu); break;
       case 'party_join_code': codigoGrupoEntrar(eu, d); break;
+      case 'online_list': listaOnline(eu); break;
+      case 'teleport_friend': teleportAmigo(eu, d); break;
+      case 'pvp_invite': pvpConvidar(eu, d); break;
+      case 'pvp_accept': pvpAceitar(eu); break;
+      case 'pvp_hit': pvpAcertar(eu, d); break;
+      case 'pvp_leave': if (eu.pvp) pvpEncerrar(eu, null); break;
+      case 'dungeon_start': dungeonIniciar(eu, d); break;
+      case 'dungeon_revive': dungeonReviver(eu); break;
+      case 'guild_mural_post': guildMuralPostar(eu, d); break;
+      case 'guild_info': guildInfoEnviar(eu); break;
+      case 'season_ranking': seasonEnviar(eu); break;
+      case 'invite_friend': conviteAmigo(eu, d); break;
+      case 'telemetry': telemetriaRegistrar(eu, d); break;
+      case 'cloud_versions': nuvemVersoesEnviar(eu); break;
+      case 'cloud_restore': nuvemRestaurar(eu, d); break;
+      case 'weekly_boss_info': enviar(socket, 'weekly_boss',
+        { active: chefeSemanal ? 1 : 0, nextAt: proximoSabado19() }); break;
       case 'ping': enviar(socket, 'pong', {}); break;
     }
   }
@@ -876,6 +1270,9 @@ servidor.on('upgrade', (req, socket) => {
     clearTimeout(eu.helloTimer);
     porIp.set(ip, Math.max(0, (porIp.get(ip) || 1) - 1));
     if (eu.id) {
+      if (eu.pvp) pvpEncerrar(eu, null);
+      sessoesGraca.set(eu.id, { partyId: eu.partyId, guild: eu.guild, x: eu.x, z: eu.z,
+        convidadoPor: eu.convidadoPor || null, ate: Date.now() + 120000 });
       const reg = salvos[eu.id] || {};
       salvos[eu.id] = {
         name: eu.name, cls: eu.cls, level: eu.level,
@@ -902,7 +1299,7 @@ setInterval(() => {
     if (agora - j.ultimoVisto > IDLE_TIMEOUT_MS) { try { s.end(); } catch {} }
   }
   simularMundo(TICK_MS / 1000);
-  if (online) broadcast('snapshot', snapshot());
+  if (online) for (const [s, j] of clientes) if (j.id) enviar(s, 'snapshot', snapshot(j));
 }, TICK_MS);
 setInterval(() => { for (const pid of grupos.keys()) avisarGrupo(pid); }, 2000); // HP do grupo vivo
 
