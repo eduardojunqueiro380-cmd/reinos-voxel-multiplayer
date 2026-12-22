@@ -204,14 +204,14 @@ function avisarGuilda(nome) {
    ===================================================================== */
 const SAFE = { x: 0, z: 152, r: 36 };
 const ZONAS_SRV = [
-  { cx: 0, cz: 148, lvlMin: 1, lvlMax: 25, bossLevel: 25, bossHome: [80, 216], bossType: 'orc', bossName: 'GROTH, O SAQUEADOR',
-    enemies: ['slime','goblin','boar','frog','shroom','bandit','bat','spider','rat','zombie','wildfox','harpy','treant','thornboar','valeArcher','scarecrow','bee','snail'] },
-  { cx: -156, cz: 0, lvlMin: 20, lvlMax: 50, bossLevel: 50, bossHome: [-76, -72], bossType: 'wolf', bossName: 'PRESA BRANCA, A RAINHA',
-    enemies: ['wolf','frostwolf','skeleton','iceimp','yeti','icegolem','frostmage','bear','frostbat','viking','frostwraith','snowspider','penguin','mammoth','owl'] },
-  { cx: 156, cz: 0, lvlMin: 45, lvlMax: 75, bossLevel: 75, bossHome: [236, -72], bossType: 'golem', bossName: 'FORJA VIVA, O COLOSSO',
-    enemies: ['imp','orc','scorpion','magmaslime','lavabat','golem','hellhound','firemage','minotaur','bombimp','obsidiangolem','ashmage','salamander','crab','phoenix'] },
-  { cx: 0, cz: -156, lvlMin: 70, lvlMax: 100, bossLevel: 100, bossHome: [0, -236], bossType: 'boss', bossName: 'GUARDIÃO DO CRISTAL',
-    enemies: ['cultist','darkknight','wraith','voidspider','voidimp','crystalgolem','vampire','lich','shadowwolf','crystalspider','deathknight','voiddrake','voidpriest','voideye','lantern','serpent'] }
+  { cx: 0, cz: 148, lvlMin: 1, lvlMax: 120, bossLevel: 120, bossHome: [80, 216], bossType: 'orc', bossName: 'GROTH, O SAQUEADOR',
+    enemies: ['slime','goblin','boar','frog','shroom','bandit','bat','spider','rat','zombie','wildfox','harpy','treant','thornboar','valeArcher','scarecrow','bee','snail','turtle','beetle','jelly','mimic','cactus','moth','druid','ninja','centaur'] },
+  { cx: -156, cz: 0, lvlMin: 100, lvlMax: 320, bossLevel: 320, bossHome: [-76, -72], bossType: 'wolf', bossName: 'PRESA BRANCA, A RAINHA',
+    enemies: ['wolf','frostwolf','skeleton','iceimp','yeti','icegolem','frostmage','bear','frostbat','viking','frostwraith','snowspider','penguin','mammoth','owl','snowman','gargoyle','wyvern','valkyrie','shaman','troll'] },
+  { cx: 156, cz: 0, lvlMin: 280, lvlMax: 600, bossLevel: 600, bossHome: [236, -72], bossType: 'golem', bossName: 'FORJA VIVA, O COLOSSO',
+    enemies: ['imp','orc','scorpion','magmaslime','lavabat','golem','hellhound','firemage','minotaur','bombimp','obsidiangolem','ashmage','salamander','crab','phoenix','hydra','worm','cyclops','berserker','chimera','gladiator'] },
+  { cx: 0, cz: -156, lvlMin: 550, lvlMax: 1000, bossLevel: 1000, bossHome: [0, -236], bossType: 'boss', bossName: 'GUARDIÃO DO CRISTAL',
+    enemies: ['cultist','darkknight','wraith','voidspider','voidimp','crystalgolem','vampire','lich','shadowwolf','crystalspider','deathknight','voiddrake','voidpriest','voideye','lantern','serpent','squid','medusa','necromancer','sphinx','manticore','basilisk'] }
 ];
 const TIPOS_SRV = {
   slime:[34,2.6,8,12],goblin:[48,3.6,11,16],boar:[72,3.9,13,20],frog:[42,3.1,10,15],shroom:[58,2.7,12,19],
@@ -230,7 +230,14 @@ const TIPOS_SRV = {
   scarecrow:[88,2.8,14,30],bee:[38,5.8,12,22],snail:[175,1.9,16,38],
   penguin:[92,3.9,17,42],mammoth:[345,2.6,26,80],owl:[76,5.4,19,48,1],
   salamander:[132,4.6,22,64,1],crab:[265,2.8,27,86],phoenix:[122,5.6,25,84,1],
-  voideye:[182,3.9,29,104,1],lantern:[152,3.4,27,98,1],serpent:[305,4.8,32,128]
+  voideye:[182,3.9,29,104,1],lantern:[152,3.4,27,98,1],serpent:[305,4.8,32,128],
+  turtle:[230,2.1,15,44],beetle:[96,4.4,16,36],jelly:[64,3,14,34],mimic:[150,3.8,20,58],
+  cactus:[120,2.6,16,40,1],moth:[58,5,15,38,1],druid:[92,3.6,17,52,1],ninja:[84,6.6,19,56],
+  centaur:[210,5.6,21,66],snowman:[170,2.9,20,62],gargoyle:[190,4.6,23,74],wyvern:[260,5.2,26,92,1],
+  valkyrie:[165,5.4,25,88],shaman:[120,3.5,23,80,1],troll:[380,2.8,29,105],hydra:[340,3.6,28,112,1],
+  worm:[240,3.9,26,96],cyclops:[330,3.1,30,108],berserker:[180,5,28,98],chimera:[300,4.9,29,118],
+  gladiator:[220,4.2,27,100],squid:[210,4.4,29,116,1],medusa:[200,4,30,124,1],
+  necromancer:[185,3.5,30,132,1],sphinx:[360,4.3,32,142],manticore:[320,5.3,33,148,1],basilisk:[390,4.1,34,155]
 };
 const SPAWN_SRV = { capPerto: 8, capTotal: 40, intervalo: 2.2, aggro: 11.5, leashDist: 21, leashCasa: 40, perseguidores: 6, persegueMax: 14 };
 const inimigos = new Map();       // id -> monstro simulado
@@ -251,16 +258,17 @@ function criarInimigo(type, x, z, opts) {
   const t = TIPOS_SRV[type] || TIPOS_SRV.slime;
   const region = opts.region !== undefined ? opts.region : regiaoSrv(x, z);
   const zn = ZONAS_SRV[region];
-  const level = clamp(Math.floor(opts.level) || zn.lvlMin, 1, 100);
-  const escala = Math.pow(1.052, Math.min(level, 45) - 1) * Math.pow(1.034, Math.max(0, level - 45));
-  const hpMul = opts.boss ? (type === 'boss' ? 5.2 : 9) : (opts.elite ? 3.4 : 1);
+  const level = clamp(Math.floor(opts.level) || zn.lvlMin, 1, 1000);
+  let escala = Math.pow(1.052, Math.min(level, 45) - 1) * Math.pow(1.034, Math.max(0, Math.min(level, 100) - 45));
+  if (level > 100) escala *= Math.pow(1 + (level - 100) / 100, 1.68);
+  const hpMul = opts.boss ? (type === 'boss' ? 1.6 : 9) : (opts.elite ? 3.4 : 1); /* guardiao final online: grupo, mas sem esponja */
   const e = {
     id: 'srv-' + (++inimigoSeq), type, x, z, homeX: x, homeZ: z, angle: Math.random() * 6.28,
     level, region, elite: !!opts.elite, boss: !!opts.boss, bossZone: opts.bossZone !== undefined ? opts.bossZone : -1,
     name: opts.name || type, ranged: !!t[4],
-    hp: Math.round(t[0] * escala * hpMul), maxHp: Math.round(t[0] * escala * hpMul),
-    speed: t[1] * (0.9 + Math.random() * 0.2), dmg: t[2] * (1 + (level - 1) * 0.10) * (opts.boss ? 1.25 : opts.elite ? 1.22 : 1),
-    xp: Math.round(t[3] * (1 + (level - 1) * 0.55) * (opts.boss ? 4 : opts.elite ? 2.2 : 1)),
+    hp: Math.round(t[0] * escala * hpMul * 1.18), maxHp: Math.round(t[0] * escala * hpMul * 1.18),
+    speed: t[1] * (0.9 + Math.random() * 0.2), dmg: t[2] * (level <= 100 ? (1 + (level - 1) * 0.10) : (10.9 * Math.pow(1 + (level - 100) / 100, 0.95))) * 1.12 * (opts.boss ? 1.25 : opts.elite ? 1.22 : 1),
+    xp: Math.round(t[3] * (1 + (level - 1) * 0.55) * (level > 100 ? Math.pow(1 + (level - 100) / 100, 0.36) : 1) * (opts.boss ? 4 : opts.elite ? 2.2 : 1)),
     aggro: false, alvoId: null, chaseT: 0, atkCd: 0.6, wanderA: Math.random() * 6.28, wanderT: 2, evento: !!opts.evento
   };
   inimigos.set(e.id, e);
@@ -297,8 +305,8 @@ function diretorSpawn(dt) {
       const region = regiaoSrv(x, z), zn = ZONAS_SRV[region];
       if (Math.hypot(x - zn.cx, z - zn.cz) > 106) continue;
       const type = zn.enemies[Math.floor(Math.random() * zn.enemies.length)];
-      const level = clamp(Math.min(zn.lvlMax, Math.max(zn.lvlMin, j.level + Math.floor(Math.random() * 5) - 2)), 1, 100);
-      criarInimigo(type, x, z, { region, level, elite: Math.random() < 0.045 });
+      const level = clamp(Math.min(zn.lvlMax, Math.max(zn.lvlMin, j.level + Math.floor(Math.random() * 5) - 2)), 1, 1000);
+      criarInimigo(type, x, z, { region, level, elite: Math.random() < 0.055 });
       break;                                                                // um por jogador por ciclo: sem enxame
     }
   }
@@ -324,9 +332,9 @@ function eventoAgendado() {
   broadcast('event', { kind: 'world_event', name: nome, nextEventAt: proximoEventoEm });
   broadcast('chat', { from: 'Reinos', channel: 'geral', text: '★ EVENTO: ' + nome + ' começou! Juntem-se, heróis!' });
   if (js.length) {
-    const nivelMedio = clamp(Math.round(js.reduce((a, j) => a + j.level, 0) / js.length), 1, 100);
+    const nivelMedio = clamp(Math.round(js.reduce((a, j) => a + j.level, 0) / js.length), 1, 1000);
     const chefe = criarInimigo(nivelMedio >= 45 ? 'golem' : 'orc', 0, 104,
-      { region: 0, level: clamp(nivelMedio + 3, 1, 100), elite: true, evento: true, name: '★ ' + nome });
+      { region: 0, level: clamp(nivelMedio + 3, 1, 1000), elite: true, evento: true, name: '★ ' + nome });
     chefe.hp = chefe.maxHp = Math.round(chefe.maxHp * (1 + js.length * 0.6));
     for (let i = 0; i < Math.min(4, 1 + js.length); i++) {
       const a = i / 4 * Math.PI * 2;
@@ -520,7 +528,7 @@ function nuvemGuardar(eu, d) {
     return enviar(eu.socket, 'cloud', { ok: 0, savedAt: atual.savedAt, level: atual.level, cls: atual.cls,
       message: 'A nuvem tem um save mais novo (' + new Date(atual.savedAt).toLocaleString('pt-BR') + '). Baixe ele antes.' });
   }
-  nuvem[chave] = { save, savedAt, level: clamp(Math.floor(+parsed.level) || 1, 1, 100), cls: String(parsed.cls).slice(0, 20) };
+  nuvem[chave] = { save, savedAt, level: clamp(Math.floor(+parsed.level) || 1, 1, 1000), cls: String(parsed.cls).slice(0, 20) };
   if (!nuvemVersoes[chave]) nuvemVersoes[chave] = [];
   if (!nuvemVersoes[chave].length || nuvemVersoes[chave][0].savedAt !== savedAt) {
     nuvemVersoes[chave].unshift({ save, savedAt, level: nuvem[chave].level, cls: nuvem[chave].cls });
@@ -539,7 +547,7 @@ function registrarStats(eu, d) {
   const num = (v, max, padrao) => Number.isFinite(+v) ? clamp(Math.floor(+v), 0, max) : (padrao || 0);
   statsRank[eu.id] = {
     name: eu.name, cls: eu.cls,
-    level: Math.max(atual.level || 0, num(d.level, 100, eu.level)),
+    level: Math.max(atual.level || 0, num(d.level, 1000, eu.level)),
     kills: Math.max(atual.kills || 0, num(d.kills, 10000000, atual.kills)),
     bosses: Math.max(atual.bosses || 0, num(d.bosses, 100000, atual.bosses)),
     tower: Math.max(atual.tower || 0, num(d.tower, 100000, atual.tower)),
@@ -727,13 +735,13 @@ function dungeonOnda(partyId) {
   const inst = masmorras.get(partyId); if (!inst) return;
   const zn = ZONAS_SRV[inst.poi.region];
   const membros = [...(grupos.get(partyId) || [])];
-  const nivelMedio = membros.length ? clamp(Math.round(membros.reduce((a, j) => a + j.level, 0) / membros.length), 1, 100) : zn.lvlMin;
+  const nivelMedio = membros.length ? clamp(Math.round(membros.reduce((a, j) => a + j.level, 0) / membros.length), 1, 1000) : zn.lvlMin;
   const qtd = 3 + inst.wave + membros.length;
   for (let i = 0; i < qtd; i++) {
     const a = i / qtd * Math.PI * 2;
     const type = zn.enemies[Math.floor(Math.random() * zn.enemies.length)];
     const e = criarInimigo(type, inst.poi.x + Math.sin(a) * 9, inst.poi.z + Math.cos(a) * 9,
-      { region: inst.poi.region, level: clamp(nivelMedio + inst.wave, 1, 100), elite: inst.wave === inst.total && i === 0 });
+      { region: inst.poi.region, level: clamp(nivelMedio + inst.wave, 1, 1000), elite: inst.wave === inst.total && i === 0 });
     e.inst = partyId; e.aggro = true;
     if (inst.wave === inst.total && i === 0) { e.name = 'GUARDIÃO DA MASMORRA'; e.hp = e.maxHp = Math.round(e.maxHp * (2 + membros.length)); }
   }
@@ -816,7 +824,7 @@ function chefeSemanalTick() {
   if (ativo && chefeSemanalSemana !== semanaAtual()) {
     chefeSemanalSemana = semanaAtual();
     const js = jogadoresOnline();
-    const nivel = js.length ? clamp(Math.round(js.reduce((a, j) => a + j.level, 0) / js.length) + 5, 15, 100) : 30;
+    const nivel = js.length ? clamp(Math.round(js.reduce((a, j) => a + j.level, 0) / js.length) + 5, 15, 1000) : 30;
     chefeSemanal = criarInimigo(nivel >= 45 ? 'golem' : 'orc', 0, 104,
       { region: 0, level: nivel, elite: true, evento: true, name: '👑 CHEFE MUNDIAL SEMANAL' });
     chefeSemanal.hp = chefeSemanal.maxHp = Math.round(chefeSemanal.maxHp * (6 + js.length * 2));
@@ -981,8 +989,8 @@ servidor.on('upgrade', (req, socket) => {
       eu.cls = CLASS_SPEED[ch.cls] ? ch.cls : 'guerreiro';
       // nivel real: hello sem nivel nao rebaixa quem ja tinha nivel salvo
       eu.level = (ch.level != null && Number.isFinite(+ch.level) && +ch.level > 0)
-        ? clamp(Math.floor(+ch.level), 1, 100)
-        : clamp(Math.floor(+(salvo && salvo.level)) || 1, 1, 100);
+        ? clamp(Math.floor(+ch.level), 1, 1000)
+        : clamp(Math.floor(+(salvo && salvo.level)) || 1, 1, 1000);
       eu.maxHp = clamp(Math.floor(+ch.maxHp) || 100, 1, 100000);
       eu.hp = clamp(Math.floor(+ch.hp) || eu.maxHp, 0, eu.maxHp);
       eu.angle = Number.isFinite(+ch.angle) ? +ch.angle : Math.PI;
@@ -1041,7 +1049,7 @@ servidor.on('upgrade', (req, socket) => {
         // null/ausente NAO vira 0/1: so atualiza com numero valido
         if (d.maxHp != null && Number.isFinite(+d.maxHp) && +d.maxHp > 0) eu.maxHp = clamp(Math.floor(+d.maxHp), 1, 100000);
         if (d.level != null && Number.isFinite(+d.level) && +d.level > 0) {
-          const novoNivel = clamp(Math.floor(+d.level), 1, 100);
+          const novoNivel = clamp(Math.floor(+d.level), 1, 1000);
           if (novoNivel !== eu.level) { eu.level = novoNivel; registrarStats(eu, { level: eu.level }); }
         }
         if (d.hp != null && Number.isFinite(+d.hp)) eu.hp = clamp(Math.floor(+d.hp), 0, eu.maxHp);
