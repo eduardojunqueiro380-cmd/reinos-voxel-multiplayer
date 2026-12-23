@@ -39,7 +39,7 @@ const SAVE_FILE = process.env.JOGADORES_FILE || path.join(__dirname, 'jogadores.
 const TICK_MS = 100;               // 10 snapshots/segundo
 const WORLD = 378;                 // limite do mapa (±378, igual ao cliente BOUND=380)
 const MAX_FRAME = 262144; /* save na nuvem cabe numa mensagem */           // mesmo teto do cliente (NET_MAX_MSG)
-const CLASS_SPEED = { guerreiro: 6.3, patrulheiro: 7.0, ronin: 7.5, mago: 6.6, necromante: 6.5, arcano: 7.6, druida: 6.8, pirata: 7.1, berserker: 6.5, xama: 6.7, duelista: 7.9 };
+const CLASS_SPEED = { guerreiro: 6.3, patrulheiro: 7.0, ronin: 7.5, mago: 6.6, necromante: 6.5, arcano: 7.1, druida: 6.9, marionetes: 7.1, paladino: 6.9, cronomante: 7.1, engenheiro: 6.9, pirata: 7.1, berserker: 6.5, xama: 6.7, duelista: 7.9 };
 const SPEED_TOLERANCE = 1.45;      // folga p/ bônus de velocidade legítimos
 const SPAWN = { x: 0, z: 182 };    // vila do Vale (spawn do cliente)
 const MAX_CONN = 200;              // teto total de conexões
@@ -322,7 +322,7 @@ function criarInimigo(type, x, z, opts) {
     name: opts.name || type, ranged: !!t[4],
     hp: Math.round(t[0] * escala * hpMul * 1.18), maxHp: Math.round(t[0] * escala * hpMul * 1.18),
     speed: t[1] * (0.9 + Math.random() * 0.2), dmg: t[2] * (level <= 100 ? (1 + (level - 1) * 0.10) : (10.9 * Math.pow(1 + (level - 100) / 100, 0.95))) * 1.12 * (opts.boss ? 1.25 : opts.elite ? 1.22 : 1),
-    xp: Math.round(t[3] * (1 + (level - 1) * 0.55) * (level > 100 ? Math.pow(1 + (level - 100) / 100, 0.36) : 1) * (opts.boss ? 4 : opts.elite ? 2.2 : 1)),
+    xp: Math.round(t[3] * (1 + (level - 1) * 0.55) * (level > 100 ? Math.pow(1 + (level - 100) / 100, 0.36) : 1) * (opts.boss || opts.mini ? 3.2 : opts.elite ? 2.2 : 1)),
     aggro: false, alvoId: null, chaseT: 0, atkCd: 0.6, wanderA: Math.random() * 6.28, wanderT: 2, evento: !!opts.evento
   };
   inimigos.set(e.id, e);
@@ -502,8 +502,8 @@ function simularMundo(dt) {
 /* dano autoritativo: cliente manda o TIPO do golpe (intencao), o
    servidor rola o numero. dmg declarado e ignorado. Recarga por tipo
    com janela de area (o mesmo cast acerta varios alvos em 350ms). */
-const CLASS_DMG_SRV = { guerreiro: 20, patrulheiro: 15, ronin: 17, mago: 22, necromante: 19, arcano: 15, druida: 18, pirata: 16, berserker: 23, xama: 20, duelista: 11.5 };
-const CLASS_RATE_SRV = { guerreiro: .48, patrulheiro: .36, ronin: .33, mago: .58, necromante: .52, arcano: .33, druida: .46, pirata: .38, berserker: .55, xama: .5, duelista: .24 };
+const CLASS_DMG_SRV = { guerreiro: 20, patrulheiro: 15, ronin: 17, mago: 22, necromante: 19, arcano: 17, druida: 16, marionetes: 17, paladino: 16, cronomante: 17, engenheiro: 16, pirata: 16, berserker: 23, xama: 20, duelista: 11.5 };
+const CLASS_RATE_SRV = { guerreiro: .48, patrulheiro: .36, ronin: .33, mago: .58, necromante: .52, arcano: .44, druida: .46, marionetes: .44, paladino: .46, cronomante: .44, engenheiro: .46, pirata: .38, berserker: .55, xama: .5, duelista: .24 };
 const GOLPE_SRV = {
   basic:    { multMax: 1.35, cd: 0 },     // cd = ritmo da classe
   finisher: { multMax: 2.7,  cd: 0 },
@@ -562,16 +562,22 @@ function acertarInimigo(eu, d) {
   if (e.raidId && typeof raid4Concluir === 'function') raid4Concluir(e, eu);
   if (e.boss && e.bossZone >= 0) chefaoRespawn[e.bossZone] = Date.now() + 240000;
   if (e.mini && e.region >= 0) miniRespawn[e.region] = Date.now() + 180000;
-  const ouro = Math.round((4 + e.level * 1.6) * (e.boss ? 30 : e.mini ? 14 : e.elite ? 6 : 1));
+  /* ouro no ritmo do cliente solo: moeda ~8.5*(1+min(nv,100)*.15+...) x moedas */
+  const moeda = 8.5 * (1 + Math.min(e.level, 100) * .15 + Math.max(0, e.level - 100) * .045);
+  const ouro = Math.max(1, Math.round(moeda * (e.boss ? 4 : e.mini ? 3 : e.elite ? 2 : 1.15)));
+  /* XP: forte paga ate +60%, fraco despenca (anti-farm, igual cliente) */
+  const difNv = e.level - (eu.level || 1);
+  const xpFator = difNv >= 0 ? 1 + Math.min(.6, difNv * .05) : Math.max(.05, 1 + difNv * .12);
+  const xpGanho = Math.max(1, Math.round(e.xp * xpFator));
   broadcast('event', { kind: 'enemy_died', id: e.id, killerId: eu.id, killerName: eu.name,
     name: e.name, type: e.type, level: e.level, region: e.region, boss: e.boss ? 1 : 0, mini: e.mini ? 1 : 0, elite: e.elite ? 1 : 0,
-    xp: e.xp, gold: ouro, x: +e.x.toFixed(1), z: +e.z.toFixed(1) });
+    xp: xpGanho, gold: ouro, key: (e.boss || e.mini) ? 1 : 0, keyRegion: e.region, x: +e.x.toFixed(1), z: +e.z.toFixed(1) });
   // grupo divide XP (50% p/ cada aliado perto) — XP autoritativo tambem
   if (eu.partyId) {
     for (const j of grupos.get(eu.partyId) || []) {
       if (j !== eu && Math.hypot(j.x - e.x, j.z - e.z) < 45) {
-        authGanharXp(j, Math.round(e.xp * 0.5));
-        enviar(j.socket, 'event', { kind: 'xp_share', xp: Math.round(e.xp * 0.5), from: eu.name });
+        authGanharXp(j, Math.round(xpGanho * 0.5));
+        enviar(j.socket, 'event', { kind: 'xp_share', xp: Math.round(xpGanho * 0.5), from: eu.name });
       }
     }
   }
@@ -579,7 +585,7 @@ function acertarInimigo(eu, d) {
   const a = authDe(eu);
   a.kills++; if (e.boss || e.mini) a.bosses++;
   a.ouro = clamp(a.ouro + ouro, 0, 999999999);
-  authGanharXp(eu, e.xp);
+  authGanharXp(eu, xpGanho);
   registrarStats(eu, {});
   pontosTemporada(eu, 1, (e.boss || e.mini) ? 1 : 0);
   if (eu.guild) { const g = guildaExtra(eu.guild); g.quest.kills++; }
@@ -692,10 +698,22 @@ function nuvemPegar(eu) {
    Limite honesto: o jogo solo continua local (save no aparelho); o
    que o servidor garante e tudo que vale online/ranking/mercado.
    ===================================================================== */
-function xpNeedSrv(level) {
-  const lv = Math.min(level, 999);
-  if (lv <= 100) return Math.round(55 * Math.pow(lv, 1.5) + 35 * lv);
-  return Math.round((55 * Math.pow(100, 1.5) + 3500) * Math.pow(lv / 100, 1.32));
+function xpCurveSrv(lv, pts) {
+  if (lv <= pts[0][0]) return pts[0][1];
+  for (let i = 1; i < pts.length; i++) {
+    if (lv <= pts[i][0]) {
+      const t = (Math.log(lv) - Math.log(pts[i - 1][0])) / (Math.log(pts[i][0]) - Math.log(pts[i - 1][0]));
+      return pts[i - 1][1] + (pts[i][1] - pts[i - 1][1]) * t;
+    }
+  }
+  return pts[pts.length - 1][1];
+}
+function xpNeedSrv(level) { /* identica ao xpNeedFor do cliente (grind consistente) */
+  const lv = Math.max(1, Math.min(level, 999));
+  const base = xpCurveSrv(lv, [[1,18],[50,24],[100,32],[200,55],[350,75],[550,100],[750,140],[1000,190]]);
+  const kills = xpCurveSrv(lv, [[1,8],[10,16],[30,25],[70,32],[120,36],[400,42],[1000,50]]);
+  const factor = (1 + (lv - 1) * .55) * (lv > 100 ? Math.pow(lv / 100, .36) : 1);
+  return Math.round(base * factor * kills);
 }
 function authDe(eu) {
   let a = autoridade[eu.id];
@@ -893,7 +911,7 @@ function guildaExtra(nome) {
   return g;
 }
 /* ---- 18: lista online + ir ate o amigo ---- */
-const CLS_NOMES = { guerreiro: 'Guerreiro', patrulheiro: 'Patrulheiro', ronin: 'Ronin do Véu', mago: 'Mago Arcano', necromante: 'Necromante', arcano: 'Caçador das Sombras', druida: 'Druida', pirata: 'Pirata', berserker: 'Berserker', xama: 'Xamã', duelista: 'Duelista' };
+const CLS_NOMES = { guerreiro: 'Guerreiro', patrulheiro: 'Patrulheiro', ronin: 'Ronin do Véu', mago: 'Mago Arcano', necromante: 'Necromante', arcano: 'Cronomante', druida: 'Engenheiro', marionetes: 'Cronomante', paladino: 'Engenheiro', cronomante: 'Cronomante', engenheiro: 'Engenheiro', pirata: 'Pirata', berserker: 'Berserker', xama: 'Xamã', duelista: 'Duelista' };
 function listaOnline(eu) {
   const list = jogadoresOnline().map(j => ({
     name: j.name, cls: j.cls, clsName: CLS_NOMES[j.cls] || j.cls, level: j.level,
@@ -2270,7 +2288,7 @@ const servidor = http.createServer((req, res) => {
     if (rota === '/ranking') return res.end(JSON.stringify({ online, ranking: rankingTop(), season: seasonAtual() }));
     if (rota === '/online') return res.end(JSON.stringify({ online,
       players: jogadoresOnline().map(j => ({ name: j.name, level: j.level, cls: j.cls })) }));
-    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-22-confinamento-32pois', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
+    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-22-cronomante-engenheiro-economia', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Reinos Voxel — servidor multiplayer online. Jogadores: ' + online);
@@ -2326,12 +2344,12 @@ servidor.on('upgrade', (req, socket) => {
       eu.accountId = cleanId(d.accountId);
       const nomePedido = cleanName(d.name) || cleanName(ch.name) || 'Herói';
       eu.name = nomeUnico(nomePedido, charId);
-      eu.cls = CLASS_SPEED[ch.cls] ? ch.cls : 'guerreiro';
+      eu.cls = (ch.cls === 'arcano' || ch.cls === 'marionetes') ? 'cronomante' : (ch.cls === 'druida' || ch.cls === 'paladino') ? 'engenheiro' : ch.cls === 'duelista' ? 'ronin' : (CLASS_SPEED[ch.cls] ? ch.cls : 'guerreiro');
       // nivel autoritativo: migracao/sincronizacao com teto (authSemear);
       // declarar nivel alto no hello nao vira nivel alto online
       authSemear(eu, salvo, ch);
       authEquipamento(eu, ch);
-      const hpBaseCls = { guerreiro: 185, patrulheiro: 122, ronin: 152, mago: 112, necromante: 118, arcano: 140, druida: 150, pirata: 145, berserker: 212, xama: 134, duelista: 132 }[eu.cls] || 130;
+      const hpBaseCls = { guerreiro: 185, patrulheiro: 122, ronin: 152, mago: 112, necromante: 118, arcano: 128, druida: 140, marionetes: 128, paladino: 140, cronomante: 128, engenheiro: 140, pirata: 145, berserker: 212, xama: 134, duelista: 132 }[eu.cls] || 130;
       const maxHpTeto = Math.round((hpBaseCls + 8 * Math.max(0, eu.level - 1) + (eu.equipHp || 0) + 600) * 1.6);
       eu.maxHp = clamp(Math.floor(+ch.maxHp) || hpBaseCls, 1, maxHpTeto);
       eu.hp = clamp(Math.floor(+ch.hp) || eu.maxHp, 0, eu.maxHp);
@@ -2406,7 +2424,16 @@ servidor.on('upgrade', (req, socket) => {
         const len = Math.hypot(mx, mz);
         if (len > 1) { mx /= len; mz /= len; }
         eu.mx = mx; eu.mz = mz;
+        const skillNova = !!d.skill && !(eu.flags && eu.flags.skill);
         eu.flags = { attack: !!d.attack, block: !!d.block, skill: !!d.skill, ult: !!d.ult, dash: !!d.dash, jump: !!d.jump, emote: !!d.emote };
+        /* Cronomante: Parada no Tempo (cd 8s) e Engenheiro: Torreta (cd 9s)
+           avisam os outros p/ verem o efeito; dano entra pelo golpe
+           autoritativo (skill/pet). Sem cura/invocacao viva. */
+        const cdCls = eu.cls === 'cronomante' ? 8000 : eu.cls === 'engenheiro' ? 9000 : 0;
+        if (skillNova && cdCls && agora - (eu.ultimaSkillCls || 0) > cdCls) {
+          eu.ultimaSkillCls = agora;
+          broadcast('event', { kind: eu.cls === 'cronomante' ? 'time_stop' : 'turret_deploy', fromId: eu.id, from: eu.name, x: +eu.x.toFixed(1), z: +eu.z.toFixed(1) });
+        }
         if (d.eq != null && Number.isFinite(+d.eq)) eu.eq = clamp(Math.floor(+d.eq), -1, 4);
         if (typeof d.skin === 'string' && /^[a-z0-9_-]{1,24}$/i.test(d.skin)) eu.skin = d.skin;
         if (d.cape === null || (typeof d.cape === 'number' && isFinite(d.cape)))
@@ -2415,7 +2442,7 @@ servidor.on('upgrade', (req, socket) => {
           eu.armorCol = d.armorCol === null ? null : clamp(Math.round(d.armorCol), 0, 16777215);
         // null/ausente NAO vira 0/1: so atualiza com numero valido
         if (d.maxHp != null && Number.isFinite(+d.maxHp) && +d.maxHp > 0) {
-          const hpBaseCls = { guerreiro: 185, patrulheiro: 122, ronin: 152, mago: 112, necromante: 118, arcano: 140, druida: 150, pirata: 145, berserker: 212, xama: 134, duelista: 132 }[eu.cls] || 130;
+          const hpBaseCls = { guerreiro: 185, patrulheiro: 122, ronin: 152, mago: 112, necromante: 118, arcano: 128, druida: 140, marionetes: 128, paladino: 140, cronomante: 128, engenheiro: 140, pirata: 145, berserker: 212, xama: 134, duelista: 132 }[eu.cls] || 130;
           const teto = Math.round((hpBaseCls + 8 * Math.max(0, eu.level - 1) + (eu.equipHp || 0) + 600) * 1.6);
           eu.maxHp = clamp(Math.floor(+d.maxHp), 1, teto);
         }
