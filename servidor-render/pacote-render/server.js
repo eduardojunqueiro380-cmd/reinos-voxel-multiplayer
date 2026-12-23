@@ -286,6 +286,9 @@ function snapshot(para) {
     if (!j.id) continue;
     players.push({
       id: j.id, name: j.name, cls: j.cls, guild: j.guild || '', title: j.title || '',
+      guildLevel: j.guild ? guildaExtra(j.guild).level : 0,
+      guildEmblem: j.guild ? guildaExtra(j.guild).emblema : null,
+      setInfo: j.setInfo || null,
       x: +j.x.toFixed(2), z: +j.z.toFixed(2), vx: +(j.vx||0).toFixed(2), vz: +(j.vz||0).toFixed(2), angle: +j.angle.toFixed(3),
       level: j.level, hp: j.hp, maxHp: j.maxHp, status: j.status || 'online',
       skin: j.skin || 'padrao', cape: (j.cape == null ? null : j.cape), armorCol: (j.armorCol == null ? null : j.armorCol),
@@ -315,13 +318,10 @@ function sairDoGrupo(j) {
       ![...linksGrupo.values()].some(r => r.partyId === pid && r.ate > Date.now())) grupos.delete(pid); }
   enviar(j.socket, 'party_state', { id: null, members: [] });
 }
-function membrosGuilda(nome) {
-  const out = [];
-  for (const j of clientes.values()) if (j.id && j.guild === nome) out.push({ id: j.id, name: j.name, level: j.level });
-  return out;
-}
+function membrosGuilda(nome) { return estadoGuilda(nome).members; }
 function avisarGuilda(nome) {
-  const st = { name: nome, members: membrosGuilda(nome) };
+  if (!nome) return;
+  const st = estadoGuilda(nome);
   for (const j of clientes.values()) if (j.id && j.guild === nome) enviar(j.socket, 'guild_state', st);
 }
 
@@ -685,9 +685,12 @@ function danoServidor(eu, d) {
   const nivel = eu.level || 1;
   const nivelMul = Math.pow(1.03, Math.min(nivel, 100) - 1) * Math.pow(1.0008, Math.max(0, nivel - 100));
   const gearMul = 1 + Math.min(1.6, eu.equipDmg || 0) + Math.min(1.2, (eu.forca || 0) * .025) + .18; // talentos/buffs: folga
+  const sb = eu.setBonus || {};
+  const setMul = 1 + (sb.dmg || 0) + ((kind === 'skill' || kind === 'skill2') ? (sb.skillDmg || 0) : 0) + (kind === 'ult' ? (sb.ultDmg || 0) : 0);
+  const guildMul = 1 + (eu.guild ? guildaBonusDano(eu.guild) : 0);
   const mult = clamp(+d.mul || 1, .25, def.multMax);
-  let dmg = (CLASS_DMG_SRV[eu.cls] || 16) * nivelMul * gearMul * mult * (0.9 + Math.random() * 0.22);
-  if (Math.random() < .16) dmg *= 1.9; // critico rolado no servidor
+  let dmg = (CLASS_DMG_SRV[eu.cls] || 16) * nivelMul * gearMul * setMul * guildMul * mult * (0.9 + Math.random() * 0.22);
+  if (Math.random() < .16 + (sb.crit || 0)) dmg *= 1.9 + (sb.critDmg || 0); // critico rolado no servidor
   return Math.max(1, Math.round(dmg));
 }
 function acertarInimigo(eu, d) {
@@ -743,7 +746,7 @@ function acertarInimigo(eu, d) {
   authGanharXp(eu, xpGanho);
   registrarStats(eu, {});
   pontosTemporada(eu, 1, (e.boss || e.mini) ? 1 : 0);
-  if (eu.guild) { const g = guildaExtra(eu.guild); g.quest.kills++; }
+  if (eu.guild) guildaRegistrarAbate(eu, e);
   if (e.semanal && e.participantes) {
     for (const pid of e.participantes)
       for (const j of clientes.values()) if (j.id === pid) enviar(j.socket, 'event', { kind: 'weekly_reward' });
@@ -974,12 +977,22 @@ function authGanharXp(eu, xp) {
   eu.level = a.level;
   if (subiu) registrarStats(eu, {});
 }
+/* Conjuntos (mesmos bonus do cliente): servidor conta pecas validadas
+   (setId so entra em item epico+ via mktValidarItem) e aplica a parte
+   de dano/critico no dano autoritativo. Declarar bonus nao basta. */
+const SET_BONUS_SRV = {
+  vale:      { name: 'Conjunto do Vale Lúmen', two: { hpPct: .08, regen: .4 }, four: { dmg: .08, speed: .04 } },
+  presa:     { name: 'Conjunto da Presa Gélida', two: { armor: .06, crit: .04 }, four: { critDmg: .25, cd: .08 } },
+  caldeira:  { name: 'Conjunto da Caldeira', two: { dmg: .07, armor: .03 }, four: { skillDmg: .12, lifesteal: .02 } },
+  santuario: { name: 'Conjunto do Santuário Roxo', two: { crit: .05, energy: .12 }, four: { ultDmg: .15, dmg: .06 } }
+};
 function authEquipamento(eu, ch) {
   // snapshot de equipamento validado item a item (mesma regra do
   // mercado); serve p/ dano/poder do servidor, nunca o valor cru
   eu.equipDmg = 0; eu.equipPower = 0; eu.equipHp = 0;
-  const lista = Array.isArray(ch && ch.equip) ? ch.equip.slice(0, 4) : [];
-  const slots = new Set();
+  eu.setBonus = {}; eu.setInfo = null;
+  const lista = Array.isArray(ch && ch.equip) ? ch.equip.slice(0, 4) : (Array.isArray(ch) ? ch.slice(0, 4) : []);
+  const slots = new Set(); const pecas = {};
   for (const bruto of lista) {
     const item = (typeof mktValidarItem === 'function') ? mktValidarItem(bruto, eu.level) : null;
     if (!item || slots.has(item.slot)) continue;
@@ -987,7 +1000,16 @@ function authEquipamento(eu, ch) {
     eu.equipDmg += Math.min(0.6, item.stats.dmg || 0);
     eu.equipHp += Math.min(2500, item.stats.hp || 0);
     eu.equipPower += item.power;
+    if (item.setId && SET_BONUS_SRV[item.setId]) pecas[item.setId] = (pecas[item.setId] || 0) + 1;
   }
+  let melhor = null;
+  for (const [id, n] of Object.entries(pecas)) {
+    const def = SET_BONUS_SRV[id];
+    if (n >= 2) for (const [k, v] of Object.entries(def.two)) eu.setBonus[k] = (eu.setBonus[k] || 0) + v;
+    if (n >= 4) for (const [k, v] of Object.entries(def.four)) eu.setBonus[k] = (eu.setBonus[k] || 0) + v;
+    if (!melhor || n > melhor.pieces) melhor = { id, name: def.name, pieces: n, tier: n >= 4 ? 4 : n >= 2 ? 2 : 0 };
+  }
+  if (melhor) eu.setInfo = { ...melhor, bonus: eu.setBonus };
   const forcaMax = 3 * Math.max(0, eu.level - 1) + 30;
   eu.forca = clamp(Math.floor(+(ch && ch.forca)) || 0, 0, forcaMax);
 }
@@ -1103,11 +1125,110 @@ function pontosTemporada(eu, kills, bosses) {
   reg.points += (kills || 0) * 1 + (bosses || 0) * 50;
   temporada[s][eu.id] = reg;
 }
+/* ---- Guilda estruturada (2026-12-23): nivel/XP, brasao, cargos,
+   contribuicao por membro, missao semanal e bonus de dano por nivel.
+   Mesmo esquema da casa: estado do servidor, sincronizado p/ todos. */
+const GUILD_MAX_LEVEL = 30;
+function guildaXpNeed(level) { return Math.round(200 * Math.pow(Math.max(1, level), 1.45)); }
+function guildaBonusDano(nome) { const g = guildasExtra[nome]; return g ? Math.min(.10, Math.max(0, (g.level || 1) - 1) * .004) : 0; }
+function emblemaValido(d, atual) {
+  const base = atual || { icon: '🛡', color: '#ffd94d', bg: '#3b2a6b', shape: 'escudo' };
+  if (!d || typeof d !== 'object') return base;
+  const cor = v => /^#[0-9a-fA-F]{6}$/.test(String(v || '')) ? String(v).toLowerCase() : null;
+  return {
+    icon: cleanText(d.icon, 4) || base.icon,
+    color: cor(d.color) || base.color,
+    bg: cor(d.bg) || base.bg,
+    shape: ['escudo', 'circulo', 'losango', 'estandarte'].includes(d.shape) ? d.shape : base.shape
+  };
+}
 function guildaExtra(nome) {
   if (!guildasExtra[nome]) guildasExtra[nome] = { mural: [], quest: { week: semanaAtual(), kills: 0, goal: 300 } };
   const g = guildasExtra[nome];
-  if (g.quest.week !== semanaAtual()) g.quest = { week: semanaAtual(), kills: 0, goal: 300 };
+  if (!Array.isArray(g.mural)) g.mural = [];
+  if (!g.quest || g.quest.week !== semanaAtual()) g.quest = { week: semanaAtual(), kills: 0, goal: 300, rewarded: 0 };
+  g.level = clamp(Math.floor(+g.level) || 1, 1, GUILD_MAX_LEVEL);
+  g.xp = Math.max(0, Math.floor(+g.xp) || 0);
+  g.totalXp = Math.max(g.totalXp || 0, g.xp);
+  g.kills = Math.max(0, Math.floor(+g.kills) || 0);
+  g.bosses = Math.max(0, Math.floor(+g.bosses) || 0);
+  g.emblema = emblemaValido(g.emblema, null);
+  g.motd = cleanText(g.motd, 120);
+  if (!g.contrib || typeof g.contrib !== 'object') g.contrib = {};
+  if (!g.createdAt) g.createdAt = Date.now();
   return g;
+}
+function guildaCargo(g, id) {
+  if (g.founderId && g.founderId === id) return 'fundador';
+  const c = g.contrib[id];
+  return (c && c.role === 'oficial') ? 'oficial' : 'membro';
+}
+function guildaMembroTocar(eu) {
+  if (!eu.guild) return null;
+  const g = guildaExtra(eu.guild);
+  const c = g.contrib[eu.id] || { xp: 0, kills: 0, bosses: 0, joinedAt: Date.now(), role: 'membro' };
+  c.name = eu.name; c.level = eu.level; c.cls = eu.cls; c.title = eu.title || '';
+  g.contrib[eu.id] = c;
+  return g;
+}
+function estadoGuilda(nome) {
+  const g = guildaExtra(nome);
+  const online = new Map();
+  for (const j of clientes.values()) if (j.id && j.guild === nome) online.set(j.id, j);
+  const ids = new Set([...Object.keys(g.contrib), ...online.keys()]);
+  for (const [id, s] of Object.entries(salvos)) if (s && s.guild === nome) ids.add(id);
+  const members = [...ids].map(id => {
+    const j = online.get(id), s = salvos[id] || {}, c = g.contrib[id] || {};
+    return { id, name: (j && j.name) || s.name || c.name || 'Herói',
+      level: (j && j.level) || s.level || c.level || 1, cls: (j && j.cls) || s.cls || c.cls || '',
+      title: (j && j.title) || s.title || c.title || '', role: guildaCargo(g, id),
+      online: !!j, contribXp: c.xp || 0, kills: c.kills || 0, bosses: c.bosses || 0, joinedAt: c.joinedAt || null };
+  }).sort((a, b) => (b.online - a.online) || (b.contribXp - a.contribXp) || (b.level - a.level));
+  return { name: nome, level: g.level, xp: g.xp, xpNext: g.level >= GUILD_MAX_LEVEL ? 0 : guildaXpNeed(g.level),
+    totalXp: g.totalXp, kills: g.kills, bosses: g.bosses,
+    emblema: g.emblema, emblem: g.emblema, motd: g.motd || '',
+    founderId: g.founderId || null, founderName: g.founderName || '', createdAt: g.createdAt,
+    quest: { week: g.quest.week, kills: g.quest.kills, goal: g.quest.goal, done: g.quest.kills >= g.quest.goal ? 1 : 0 },
+    perks: { dmgBonus: +guildaBonusDano(nome).toFixed(3) },
+    members };
+}
+function guildaGanharXp(nome, xp, eu) {
+  const g = guildaExtra(nome);
+  xp = Math.max(0, Math.round(xp) || 0); if (!xp) return;
+  g.xp += xp; g.totalXp += xp;
+  if (eu) { const c = g.contrib[eu.id]; if (c) c.xp += xp; }
+  let subiu = false;
+  while (g.level < GUILD_MAX_LEVEL && g.xp >= guildaXpNeed(g.level)) { g.xp -= guildaXpNeed(g.level); g.level++; subiu = true; }
+  if (g.level >= GUILD_MAX_LEVEL) g.xp = 0;
+  if (subiu) {
+    for (const j of clientes.values()) if (j.id && j.guild === nome) {
+      enviar(j.socket, 'event', { kind: 'guild_levelup', guild: nome, level: g.level });
+      enviar(j.socket, 'chat', { from: 'Reinos', channel: 'guilda', text: '🏰 A guilda ' + nome + ' subiu p/ o nível ' + g.level + '! Bônus de dano +' + Math.round(guildaBonusDano(nome) * 100) + '%.' });
+    }
+    avisarGuilda(nome);
+  }
+}
+function guildaRegistrarAbate(eu, e) {
+  const g = guildaMembroTocar(eu); if (!g) return;
+  const c = g.contrib[eu.id];
+  g.quest.kills++; g.kills++; c.kills++;
+  if (e.boss || e.mini) { g.bosses++; c.bosses++; }
+  let xp = e.boss ? 80 : e.mini ? 30 : e.elite ? 6 : 2;
+  if (g.quest.kills >= g.quest.goal && !g.quest.rewarded) { g.quest.rewarded = 1; xp += 500; }
+  guildaGanharXp(eu.guild, xp, eu);
+}
+function tituloValido(v) {
+  if (typeof v !== 'string') return '';
+  return v.replace(/[<>&"'`]/g, '').replace(/\s+/g, ' ').trim().slice(0, 28);
+}
+function tituloSincronizar(eu, v) {
+  if (typeof v !== 'string') return;
+  const t = tituloValido(v);
+  if (t === eu.title) return;
+  eu.title = t;
+  if (salvos[eu.id]) salvos[eu.id].title = t;
+  if (eu.guild) guildaMembroTocar(eu);
+  salvar();
 }
 /* ---- 18: lista online + ir ate o amigo ---- */
 const CLS_NOMES = { guerreiro: 'Guerreiro', patrulheiro: 'Patrulheiro', ronin: 'Ronin do Véu', mago: 'Mago Arcano', necromante: 'Necromante', arcano: 'Cronomante', druida: 'Engenheiro', marionetes: 'Cronomante', paladino: 'Engenheiro', cronomante: 'Cronomante', engenheiro: 'Engenheiro', pirata: 'Pirata', berserker: 'Berserker', xama: 'Xamã', duelista: 'Duelista' };
@@ -1137,7 +1258,9 @@ function erroNaoOnline(eu,tipo,extra){
 function listaOnline(eu) {
   const list = jogadoresOnline().map(j => ({
     name: j.name, cls: j.cls, clsName: CLS_NOMES[j.cls] || j.cls, level: j.level,
-    guild: j.guild || '', title: j.title || '', status: j.status || 'online',
+    guild: j.guild || '', guildLevel: j.guild ? guildaExtra(j.guild).level : 0,
+    guildEmblem: j.guild ? guildaExtra(j.guild).emblema : null,
+    title: j.title || '', setInfo: j.setInfo || null, status: j.status || 'online',
     regionName: ['Vale Lúmen', 'Picos Gélidos', 'Caldeira', 'Santuário Roxo', 'Bosque Umbral', 'Dunas de Ouro', 'Abismo Glacial', 'Céu Partido'][regiaoSrv(j.x, j.z)]
   }));
   enviar(eu.socket, 'online', { list });
@@ -1411,19 +1534,35 @@ function chefeSemanalTick() {
 }
 /* ---- 19/20: guilda completa + temporada ---- */
 function guildInfoEnviar(eu) {
-  if (!eu.guild) return enviar(eu.socket, 'guild_info', { name: null, mural: [], quest: { kills: 0, goal: 300, done: 0 }, ranking: [] });
+  if (!eu.guild) return enviar(eu.socket, 'guild_info', { name: null, level: 0, xp: 0, xpNext: 0, emblema: null, emblem: null, motd: '', members: [], mural: [], quest: { kills: 0, goal: 300, done: 0 }, ranking: [] });
+  guildaMembroTocar(eu);
   const g = guildaExtra(eu.guild);
-  const membros = [];
-  for (const [id, s] of Object.entries(salvos)) if (s && s.guild === eu.guild) {
-    const st = statsRank[id] || {};
-    membros.push({ name: s.name, level: st.level || s.level || 1, power: st.power || 0, kills: st.kills || 0 });
-  }
-  membros.sort((a, b) => b.power - a.power);
-  enviar(eu.socket, 'guild_info', {
-    name: eu.guild, mural: g.mural.slice(-12),
-    quest: { kills: g.quest.kills, goal: g.quest.goal, done: g.quest.kills >= g.quest.goal ? 1 : 0 },
-    ranking: membros.slice(0, 15)
-  });
+  const st = estadoGuilda(eu.guild);
+  const ranking = st.members.map(m => { const sr = statsRank[m.id] || {};
+    return { ...m, power: sr.power || 0 }; }).sort((a, b) => (b.contribXp - a.contribXp) || (b.power - a.power));
+  enviar(eu.socket, 'guild_info', { ...st, mural: g.mural.slice(-12), ranking: ranking.slice(0, 15) });
+}
+function guildaMotd(eu, d) {
+  if (!eu.guild) return enviar(eu.socket, 'error', { message: 'Você não está em uma guilda.' });
+  const g = guildaExtra(eu.guild);
+  if (!['fundador', 'oficial'].includes(guildaCargo(g, eu.id)))
+    return enviar(eu.socket, 'error', { message: 'Só fundador/oficial muda o recado da guilda.' });
+  g.motd = cleanText(d.motd != null ? d.motd : d.text, 120);
+  salvar(); avisarGuilda(eu.guild);
+}
+function guildaCargoMudar(eu, d) {
+  if (!eu.guild) return enviar(eu.socket, 'error', { message: 'Você não está em uma guilda.' });
+  const g = guildaExtra(eu.guild);
+  if (guildaCargo(g, eu.id) !== 'fundador')
+    return enviar(eu.socket, 'error', { message: 'Só o fundador muda cargos da guilda.' });
+  const alvo = acharOnline(d.targetName);
+  const alvoId = alvo && alvo.guild === eu.guild ? alvo.id
+    : Object.keys(g.contrib).find(id => (g.contrib[id].name || '').toLowerCase() === String(d.targetName || '').toLowerCase());
+  if (!alvoId || alvoId === eu.id) return enviar(eu.socket, 'error', { message: 'Membro não encontrado na guilda.' });
+  const role = d.role === 'oficial' ? 'oficial' : 'membro';
+  if (!g.contrib[alvoId]) g.contrib[alvoId] = { xp: 0, kills: 0, bosses: 0, joinedAt: Date.now() };
+  g.contrib[alvoId].role = role;
+  salvar(); avisarGuilda(eu.guild);
 }
 function guildMuralPostar(eu, d) {
   if (!eu.guild) return enviar(eu.socket, 'error', { message: 'Você não está em uma guilda.' });
@@ -2495,17 +2634,16 @@ function arenaDuelLeave(eu) {
   enviar(eu.socket, 'arena_duel', { kind: 'left', message: 'Você saiu da arena de duelo.' });
 }
 function emblemaGuilda(eu, d) {
-  const icon = cleanText(d.icon, 4) || '🛡';
-  const color = /^#[0-9a-fA-F]{6}$/.test(String(d.color || '')) ? d.color : '#ffd94d';
-  if (eu.guild) {
-    const g = guildaExtra(eu.guild);
-    g.emblema = { icon, color };
-    salvar();
-    for (const j of clientes.values()) if (j.id && j.guild === eu.guild)
-      enviar(j.socket, 'guild_emblem', { icon, color, guild: eu.guild });
-  } else {
-    enviar(eu.socket, 'guild_emblem', { icon, color });
-  }
+  const entrada = (d.emblema && typeof d.emblema === 'object') ? d.emblema : (d.emblem && typeof d.emblem === 'object') ? d.emblem : d;
+  if (!eu.guild) return enviar(eu.socket, 'error', { message: 'Entre numa guilda p/ mudar o brasão.' });
+  const g = guildaExtra(eu.guild);
+  if (g.founderId && !['fundador', 'oficial'].includes(guildaCargo(g, eu.id)))
+    return enviar(eu.socket, 'error', { message: 'Só fundador/oficial muda o brasão da guilda.' });
+  g.emblema = emblemaValido(entrada, g.emblema);
+  salvar();
+  for (const j of clientes.values()) if (j.id && j.guild === eu.guild)
+    enviar(j.socket, 'guild_emblem', { ...g.emblema, emblema: g.emblema, emblem: g.emblema, guild: eu.guild, level: g.level });
+  avisarGuilda(eu.guild);
 }
 
 /* ---- limpeza ao desconectar ---- */
@@ -2530,7 +2668,7 @@ const servidor = http.createServer((req, res) => {
     if (rota === '/ranking') return res.end(JSON.stringify({ online, ranking: rankingTop(), season: seasonAtual() }));
     if (rota === '/online') return res.end(JSON.stringify({ online,
       players: jogadoresOnline().map(j => ({ name: j.name, level: j.level, cls: j.cls })) }));
-    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-23-pets-lotes', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow','fx_eventos','snapshot_20hz','interesse_95','contas_multi_sessao','usuario_normalizado','chefoes_sempre','pets_snapshot','lotes_casa'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
+    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-23-guilda-nivel-brasao', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow','fx_eventos','snapshot_20hz','interesse_95','contas_multi_sessao','usuario_normalizado','chefoes_sempre','pets_snapshot','lotes_casa','guilda_nivel_xp','guilda_brasao','guilda_cargos','titulo_snapshot','conjunto_bonus'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Reinos Voxel — servidor multiplayer online. Jogadores: ' + online);
@@ -2609,7 +2747,7 @@ servidor.on('upgrade', (req, socket) => {
       eu.skin = typeof ch.skin === 'string' && /^[a-z0-9_-]{1,24}$/i.test(ch.skin) ? ch.skin : 'padrao';
       eu.cape = (typeof ch.cape === 'number' && isFinite(ch.cape)) ? clamp(Math.round(ch.cape), 0, 16777215) : null;
       eu.armorCol = (typeof ch.armorCol === 'number' && isFinite(ch.armorCol)) ? clamp(Math.round(ch.armorCol), 0, 16777215) : null;
-      eu.title = typeof ch.title === 'string' ? ch.title.replace(/[<>&"'`]/g, '').slice(0, 28) : '';
+      eu.title = tituloValido(ch.title) || tituloValido(salvo && salvo.title);
       petSincronizar(eu, ch.pet, ch);
       const codConvite = String(d.inviteCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
       if (codConvite.length === 6 && !convitesAmigo[codConvite])
@@ -2627,7 +2765,7 @@ servidor.on('upgrade', (req, socket) => {
       // reivindica/atualiza o registro (hash do token, nunca o token)
       salvos[eu.id] = {
         name: eu.name, cls: eu.cls, level: eu.level,
-        x: +eu.x.toFixed(2), z: +eu.z.toFixed(2), guild: eu.guild,
+        x: +eu.x.toFixed(2), z: +eu.z.toFixed(2), guild: eu.guild, title: eu.title || '',
         casa: (salvo && salvo.casa) || undefined,
         tokenHash: (typeof d.token === 'string' && d.token.length >= 16)
           ? hashToken(d.token) : (salvo && salvo.tokenHash) || null
@@ -2641,14 +2779,15 @@ servidor.on('upgrade', (req, socket) => {
         sessionId: crypto.randomUUID(), playerId: eu.id, name: eu.name,
         level: eu.level, cls: eu.cls,
         auth: { level: eu.level, kills: authDe(eu).kills, bosses: authDe(eu).bosses, serverGold: authDe(eu).ouro },
-        partyId: eu.partyId, guild: eu.guild, x: eu.x, z: eu.z,
+        partyId: eu.partyId, guild: eu.guild, title: eu.title || '', setInfo: eu.setInfo || null,
+        guildInfo: eu.guild ? estadoGuilda(eu.guild) : null, x: eu.x, z: eu.z,
         shared: true, serverTime: Date.now(), nextEventAt: proximoEventoEm,
         house: eu.casa || null, houses: listaCasas(), lots: LOTES_CASA
       });
       enviar(socket, 'houses', { list: listaCasas(), mine: eu.casa || null, lots: LOTES_CASA });
       broadcast('chat', { from: 'Reinos', channel: 'geral', text: eu.name + ' entrou nos Reinos.' }, socket);
       enviar(socket, 'snapshot', snapshot());
-      if (eu.guild) avisarGuilda(eu.guild);
+      if (eu.guild) { guildaMembroTocar(eu); avisarGuilda(eu.guild); }
       if (eu.partyId) avisarGrupo(eu.partyId);
       { const cart = mktCarteira(eu.id);
         if (cart.entregas.length || cart.ouro > 0) mktEnviarEstado(eu); }
@@ -2692,6 +2831,9 @@ servidor.on('upgrade', (req, socket) => {
           broadcast('event', { kind: eu.cls === 'cronomante' ? 'time_stop' : 'turret_deploy', fromId: eu.id, from: eu.name, x: +eu.x.toFixed(1), z: +eu.z.toFixed(1) });
         }
         if (d.eq != null && Number.isFinite(+d.eq)) eu.eq = clamp(Math.floor(+d.eq), -1, 4);
+        if (typeof d.title === 'string') tituloSincronizar(eu, d.title);
+        if (Array.isArray(d.equip)) { const sig = JSON.stringify(d.equip).slice(0, 4000);
+          if (sig !== eu.equipSig) { eu.equipSig = sig; authEquipamento(eu, { equip: d.equip, forca: d.forca }); } }
         if (d.pet && typeof d.pet === 'object') petSincronizar(eu, d.pet);
         if (d.house && typeof d.house === 'object') casaSincronizar(eu, d.house);
         if (typeof d.skin === 'string' && /^[a-z0-9_-]{1,24}$/i.test(d.skin)) eu.skin = d.skin;
@@ -2828,9 +2970,20 @@ servidor.on('upgrade', (req, socket) => {
       case 'guild_create': {
         const nome = cleanName(d.name);
         if (!nome) { enviar(socket, 'error', { message: 'Nome de guilda inválido (3 a 16 letras).' }); break; }
+        const existente = guildasExtra[nome];
+        const jaTemMembros = Object.entries(salvos).some(([id, s]) => id !== eu.id && s && s.guild === nome);
+        if (existente && existente.founderId && existente.founderId !== eu.id && jaTemMembros) {
+          enviar(socket, 'error', { message: 'Essa guilda já existe — peça convite a um membro.' }); break;
+        }
         const antiga = eu.guild;
         eu.guild = nome;
         if (salvos[eu.id]) salvos[eu.id].guild = nome;
+        const g = guildaExtra(nome);
+        if (!g.founderId) { g.founderId = eu.id; g.founderName = eu.name; g.createdAt = g.createdAt || Date.now(); }
+        const emb = (d.emblema && typeof d.emblema === 'object') ? d.emblema : (d.emblem && typeof d.emblem === 'object') ? d.emblem : null;
+        if (emb) g.emblema = emblemaValido(emb, g.emblema);
+        if (typeof d.motd === 'string') g.motd = cleanText(d.motd, 120);
+        guildaMembroTocar(eu);
         salvar();
         if (antiga && antiga !== nome) avisarGuilda(antiga);
         avisarGuilda(nome);
@@ -2856,6 +3009,7 @@ servidor.on('upgrade', (req, socket) => {
         const antiga = eu.guild;
         eu.guild = conv.guild;
         if (salvos[eu.id]) salvos[eu.id].guild = eu.guild;
+        guildaMembroTocar(eu);
         salvar();
         if (antiga && antiga !== eu.guild) avisarGuilda(antiga);
         avisarGuilda(eu.guild);
@@ -2863,10 +3017,18 @@ servidor.on('upgrade', (req, socket) => {
       }
       case 'guild_leave': {
         const antiga = eu.guild;
+        if (antiga) {
+          const g = guildaExtra(antiga);
+          if (g.founderId === eu.id) {
+            const herdeiro = estadoGuilda(antiga).members.find(m => m.id !== eu.id && salvos[m.id] && salvos[m.id].guild === antiga);
+            g.founderId = herdeiro ? herdeiro.id : null;
+            g.founderName = herdeiro ? herdeiro.name : '';
+          }
+        }
         eu.guild = null;
         if (salvos[eu.id]) salvos[eu.id].guild = null;
         salvar();
-        enviar(socket, 'guild_state', { name: null, members: [] });
+        enviar(socket, 'guild_state', { name: null, level: 0, members: [] });
         if (antiga) avisarGuilda(antiga);
         break;
       }
@@ -2938,6 +3100,11 @@ servidor.on('upgrade', (req, socket) => {
       case 'houses_get': enviar(socket, 'houses', { list: listaCasas(), mine: eu.casa || null, lots: LOTES_CASA }); break;
       case 'pet_sync': petSincronizar(eu, d.pet || d); break;
       case 'guild_emblem': emblemaGuilda(eu, d); break;
+      case 'guild_motd': guildaMotd(eu, d); break;
+      case 'guild_role': guildaCargoMudar(eu, d); break;
+      case 'title_sync': tituloSincronizar(eu, d.title); break;
+      case 'equip_sync': authEquipamento(eu, { equip: d.equip, forca: d.forca });
+        enviar(socket, 'event', { kind: 'equip_synced', setInfo: eu.setInfo || null }); break;
       case 'ping': enviar(socket, 'pong', {}); break;
     }
   }
