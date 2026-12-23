@@ -338,7 +338,11 @@ function listaInimigos(para) {
     cand.push([d, e]);
   }
   cand.sort((a, b) => a[0] - b[0]); // mais perto primeiro: corte nunca some com o mob da frente
-  return cand.slice(0, 48).map(([, e]) => ({ id: e.id, type: e.type,
+  /* chefao/mini NUNCA sao cortados do snapshot (marcador no mapa e
+     arena sempre povoada): entram todos, comuns preenchem ate 48 */
+  const chefes = cand.filter(([, e]) => e.boss || e.mini);
+  const comuns = cand.filter(([, e]) => !(e.boss || e.mini));
+  return chefes.concat(comuns.slice(0, Math.max(0, 48 - chefes.length))).map(([, e]) => ({ id: e.id, type: e.type,
     x: +e.x.toFixed(2), z: +e.z.toFixed(2), vx: +(e.vx||0).toFixed(2), vz: +(e.vz||0).toFixed(2),
     angle: +e.angle.toFixed(2), hp: Math.ceil(e.hp), maxHp: e.maxHp, level: e.level, region: e.region,
     elite: e.elite ? 1 : 0, boss: e.boss ? 1 : 0, mini: e.mini ? 1 : 0, name: e.name, aggro: e.aggro ? 1 : 0 }));
@@ -358,9 +362,12 @@ function diretorSpawn(dt) {
   if (spawnAcum < SPAWN_SRV.intervalo) return;
   spawnAcum = 0;
   const js = jogadoresOnline();
-  if (!js.length || inimigos.size >= SPAWN_SRV.capTotal) return;
+  /* teto conta so mob comum: os 16 chefoes/minis sempre presentes
+     nao roubam vaga de spawn */
+  const comunsTotal = () => { let n = 0; for (const e of inimigos.values()) if (!e.boss && !e.mini) n++; return n; };
+  if (!js.length || comunsTotal() >= SPAWN_SRV.capTotal) return;
   for (const j of js) {
-    if (inimigos.size >= SPAWN_SRV.capTotal) break;
+    if (comunsTotal() >= SPAWN_SRV.capTotal) break;
     if (Math.hypot(j.x - SAFE.x, j.z - SAFE.z) < SAFE.r + 6) continue;   // vila: paz
     let perto = 0;
     for (const e of inimigos.values()) if (!e.boss && Math.hypot(e.x - j.x, e.z - j.z) < 35) perto++;
@@ -384,26 +391,33 @@ function diretorSpawn(dt) {
   }
 }
 function garantirMiniChefoes() {
-  const js = jogadoresOnline();
-  const nivelMax = js.reduce((m, j) => Math.max(m, j.level || 1), 0);
+  /* CHEFOES SEMPRE (2026-12-22): mini-chefao MORA no circulo dele,
+     visivel pra qualquer nivel (igual ao solo). Antes so nascia com
+     jogador a ate 25 niveis dele online -> "os bosses nao aparecem".
+     Ele ignora quem esta muito abaixo do nivel (aggro) e e intocavel
+     de fora do circulo, entao nao assusta nem mata nivel baixo. */
+  if (!jogadoresOnline().length) return;
   MINI_CHEFOES_SRV.forEach((def, i) => {
     let existe = false;
     for (const e of inimigos.values()) if (e.mini && e.region === def.region) existe = true;
-    if (!existe && nivelMax >= def.level - 25 && Date.now() >= miniRespawn[i]) {
+    if (!existe && Date.now() >= miniRespawn[i]) {
       criarInimigo(def.type, def.x, def.z,
         { region: def.region, level: def.level, mini: true, bossZone: def.region, name: def.name });
     }
   });
 }
 function garantirChefoes() {
-  // chefao so aparece quando ha jogador perto do nivel dele online
-  // (GROTH Nv.120 nao assusta nivel 1); quem ja esta na arena fica
-  const js = jogadoresOnline();
-  const nivelMax = js.reduce((m, j) => Math.max(m, j.level || 1), 0);
+  /* CHEFOES SEMPRE (2026-12-22): chefao MORA na arena da regiao,
+     visivel pra qualquer nivel (igual ao solo, bossNearLevel=true).
+     Antes so nascia com jogador a ate 25 niveis dele online (GROTH
+     Nv.120 exigia Nv.95) -> "os bosses nao aparecem". Ele ignora
+     quem esta muito abaixo do nivel (aggro) e e intocavel de fora
+     do circulo, entao ver o perigo nao mata nivel baixo. */
+  if (!jogadoresOnline().length) return;
   ZONAS_SRV.forEach((zn, zi) => {
     let existe = false;
     for (const e of inimigos.values()) if (e.boss && e.bossZone === zi) existe = true;
-    if (!existe && nivelMax >= zn.bossLevel - 25 && Date.now() >= chefaoRespawn[zi]) {
+    if (!existe && Date.now() >= chefaoRespawn[zi]) {
       criarInimigo(zn.bossType, zn.bossHome[0], zn.bossHome[1],
         { region: zi, level: zn.bossLevel, boss: true, bossZone: zi, name: zn.bossName });
     }
@@ -2385,7 +2399,7 @@ const servidor = http.createServer((req, res) => {
     if (rota === '/ranking') return res.end(JSON.stringify({ online, ranking: rankingTop(), season: seasonAtual() }));
     if (rota === '/online') return res.end(JSON.stringify({ online,
       players: jogadoresOnline().map(j => ({ name: j.name, level: j.level, cls: j.cls })) }));
-    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-22-contas-nuvem', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow','fx_eventos','snapshot_20hz','interesse_95','contas_multi_sessao','usuario_normalizado'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
+    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-22-chefoes-sempre', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow','fx_eventos','snapshot_20hz','interesse_95','contas_multi_sessao','usuario_normalizado','chefoes_sempre'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Reinos Voxel — servidor multiplayer online. Jogadores: ' + online);
