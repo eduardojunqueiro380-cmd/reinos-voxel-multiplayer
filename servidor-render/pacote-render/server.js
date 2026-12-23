@@ -613,52 +613,96 @@ function acertarInimigo(eu, d) {
 }
 /* ---- contas, nuvem, ranking, codigo de grupo ---- */
 const tentativasLogin = new Map();
-function usuarioOk(u) { return typeof u === 'string' && /^[a-z0-9_.-]{3,20}$/.test(u.toLowerCase()); }
+/* Usuario normalizado: "Eduardo Fernando", "eduardo fernando" e
+   "Éduardo_Fernando" sao a MESMA conta. Sem isso a mesma pessoa
+   criava/logava com grafia diferente e parecia senha errada. */
+function normalizarUsuario(u) {
+  return String(u || '').trim().toLowerCase().normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '').replace(/\s+/g, '_');
+}
+function usuarioOk(u) { return /^[a-z0-9_.-]{3,20}$/.test(u); }
+/* migra chaves antigas de contas/nuvem p/ forma normalizada */
+for (const k of Object.keys(contas)) {
+  const nk = normalizarUsuario(k);
+  if (nk !== k && !contas[nk]) { contas[nk] = contas[k]; delete contas[k]; }
+}
+for (const k of Object.keys(nuvem)) {
+  if (k.startsWith('conta:')) {
+    const nk = 'conta:' + normalizarUsuario(k.slice(6));
+    if (nk !== k && !nuvem[nk]) { nuvem[nk] = nuvem[k]; delete nuvem[k]; }
+  }
+}
 function hashSenha(senha, salt) { return crypto.scryptSync(String(senha), salt, 64).toString('hex'); }
+/* Varias sessoes ao mesmo tempo (celular + PC): antes era UMA so,
+   logar num aparelho derrubava a sessao do outro ("sessao expirou"
+   com a senha certa). Mantem as 5 mais recentes, 30 dias cada. */
+function sessoesDaConta(conta) {
+  if (!Array.isArray(conta.sessions)) conta.sessions = [];
+  if (conta.sessionHash) { /* formato antigo -> migra */
+    conta.sessions.push({ hash: conta.sessionHash, exp: conta.sessionExp || 0 });
+    conta.sessionHash = null; conta.sessionExp = 0; conta.sessions = [];
+  }
+  conta.sessions = conta.sessions.filter(x => x && x.hash && x.exp > Date.now());
+  return conta.sessions;
+}
 function novaSessao(conta) {
   const token = crypto.randomBytes(32).toString('hex');
-  conta.sessionHash = hashToken(token);
-  conta.sessionExp = Date.now() + 30 * 24 * 3600 * 1000;
+  const lista = sessoesDaConta(conta);
+  lista.push({ hash: hashToken(token), exp: Date.now() + 30 * 24 * 3600 * 1000 });
+  conta.sessions = lista.slice(-5);
   return token;
 }
+function sessaoValida(conta, token) {
+  return sessoesDaConta(conta).some(x => tokenOk(x.hash, token));
+}
 function contaRegistrar(eu, d) {
-  const user = String(d.user || '').toLowerCase(), pass = String(d.pass || '');
-  if (!usuarioOk(user)) return enviar(eu.socket, 'error', { message: 'Usuário inválido: 3 a 20 letras/números.' });
-  if (pass.length < 6 || pass.length > 72) return enviar(eu.socket, 'error', { message: 'Senha precisa de 6 a 72 caracteres.' });
-  if (contas[user]) return enviar(eu.socket, 'error', { message: 'Esse usuário já existe. Toque ENTRAR.' });
+  const user = normalizarUsuario(d.user), pass = String(d.pass || '');
+  if (!usuarioOk(user)) return enviar(eu.socket, 'error', { code: 'user_invalid', message: 'Usuário inválido: use 3 a 20 letras/números (espaço vira _).' });
+  if (pass.length < 6 || pass.length > 72) return enviar(eu.socket, 'error', { code: 'pass_invalid', message: 'Senha precisa de 6 a 72 caracteres.' });
+  if (contas[user]) return enviar(eu.socket, 'error', { code: 'user_exists', message: 'A conta "' + user + '" já existe. Toque ENTRAR com a mesma senha (ou recupere pelo código).' });
   const salt = crypto.randomBytes(16).toString('hex');
   contas[user] = { salt, hash: hashSenha(pass, salt), charId: eu.id, criadaEm: Date.now() };
+  const emailReg = cleanText(d.email, 80).toLowerCase();
+  if (emailReg && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(emailReg)) contas[user].email = emailReg;
   eu.contaUser = user;
   const token = novaSessao(contas[user]);
   salvar();
-  enviar(eu.socket, 'account', { user, session: token, charId: eu.id, cloud: metaNuvem(user), created: 1, createdAt: contas[user].criadaEm, cloudSavedAt: (metaNuvem(user) || {}).savedAt || 0, message: 'Conta criada e ativa. Progresso salvo na nuvem ao sincronizar.' });
+  enviar(eu.socket, 'account', { user, session: token, charId: eu.id, cloud: metaNuvem(user), created: 1, createdAt: contas[user].criadaEm, cloudSavedAt: (metaNuvem(user) || {}).savedAt || 0, message: 'Conta "' + user + '" criada e ativa neste aparelho. Toque ENVIAR SAVE P/ NUVEM p/ guardar o progresso.' });
 }
 function contaEntrar(eu, d) {
-  const user = String(d.user || '').toLowerCase(), pass = String(d.pass || '');
+  const user = normalizarUsuario(d.user), pass = String(d.pass || '');
   const chave = eu.ip + ':' + user, agora = Date.now();
   const tent = (tentativasLogin.get(chave) || []).filter(t => agora - t < 10 * 60 * 1000);
-  if (tent.length >= 8) return enviar(eu.socket, 'error', { message: 'Muitas tentativas. Espere 10 minutos.' });
+  if (tent.length >= 8) return enviar(eu.socket, 'error', { code: 'rate_limit', message: 'Muitas tentativas erradas. Espere alguns minutos e tente de novo.' });
   const conta = contas[user];
+  if (!conta) {
+    tent.push(agora); tentativasLogin.set(chave, tent);
+    return enviar(eu.socket, 'error', { code: 'user_not_found',
+      message: 'Conta "' + user + '" não encontrada neste servidor. Confira o usuário ou toque CRIAR CONTA (se o servidor reiniciou, crie de novo com a mesma senha — seu save do aparelho continua).' });
+  }
   let ok = false;
-  if (conta && pass.length >= 6 && pass.length <= 72) {
+  if (pass.length >= 6 && pass.length <= 72) {
     const a = Buffer.from(conta.hash), b = Buffer.from(hashSenha(pass, conta.salt));
     ok = a.length === b.length && crypto.timingSafeEqual(a, b);
   }
   if (!ok) {
     tent.push(agora); tentativasLogin.set(chave, tent);
-    return enviar(eu.socket, 'error', { message: 'Usuário ou senha não conferem.' });
+    return enviar(eu.socket, 'error', { code: 'wrong_password',
+      message: 'Senha não confere p/ a conta "' + user + '". Confira maiúsculas/espaços ou recupere pelo código.' });
   }
   tentativasLogin.delete(chave);
   conta.charId = eu.id;
   eu.contaUser = user;
   const token = novaSessao(conta);
   salvar();
-  enviar(eu.socket, 'account', { user, session: token, charId: eu.id, cloud: metaNuvem(user), created: 0, createdAt: conta.criadaEm || 0, cloudSavedAt: (metaNuvem(user) || {}).savedAt || 0, message: 'Conta ativa.' });
+  enviar(eu.socket, 'account', { user, session: token, charId: eu.id, cloud: metaNuvem(user), created: 0, createdAt: conta.criadaEm || 0, cloudSavedAt: (metaNuvem(user) || {}).savedAt || 0, message: 'Conta "' + user + '" ativa.' + (metaNuvem(user) ? ' Save na nuvem encontrado.' : ' Ainda sem save na nuvem — toque ENVIAR SAVE P/ NUVEM.') });
 }
 function contaSessao(eu, d) {
-  const user = String(d.user || '').toLowerCase(), conta = contas[user];
-  if (!conta || !conta.sessionHash || conta.sessionExp < Date.now() || !tokenOk(conta.sessionHash, d.session)) {
-    return enviar(eu.socket, 'error', { message: 'Sessão da conta expirou. Entre com usuário e senha.' });
+  const user = normalizarUsuario(d.user), conta = contas[user];
+  if (!conta) return enviar(eu.socket, 'error', { code: 'user_not_found',
+    message: 'Conta "' + user + '" não está neste servidor (pode ter reiniciado). Toque CRIAR CONTA com o mesmo usuário e senha.' });
+  if (!sessaoValida(conta, d.session)) {
+    return enviar(eu.socket, 'error', { code: 'session_expired', message: 'Sessão expirou neste aparelho. Entre com usuário e senha (sua conta e nuvem continuam).' });
   }
   eu.contaUser = user;
   enviar(eu.socket, 'account', { user, session: d.session, charId: conta.charId, cloud: metaNuvem(user), created: 0, createdAt: conta.criadaEm || 0, cloudSavedAt: (metaNuvem(user) || {}).savedAt || 0, message: 'Conta ativa.' });
@@ -688,11 +732,11 @@ function nuvemGuardar(eu, d, tipoResposta) {
     nuvemVersoes[chave] = nuvemVersoes[chave].slice(0, 5);
   }
   salvar();
-  enviar(eu.socket, respT, { ok: 1, savedAt, level: nuvem[chave].level, cls: nuvem[chave].cls, cloudSavedAt: savedAt, message: 'Progresso salvo na nuvem.' });
+  enviar(eu.socket, respT, { ok: 1, savedAt, level: nuvem[chave].level, cls: nuvem[chave].cls, cloudSavedAt: savedAt, account: eu.contaUser || null, message: eu.contaUser ? 'Progresso salvo na nuvem da conta "' + eu.contaUser + '".' : 'Save guardado só p/ este personagem/aparelho. Crie/entre numa conta p/ valer em qualquer aparelho.' });
 }
 function nuvemPegar(eu) {
   const n = nuvem[chaveNuvem(eu)];
-  if (!n) return enviar(eu.socket, 'error', { message: 'Nenhum save na nuvem ainda. Toque ENVIAR SAVE P/ NUVEM.' });
+  if (!n) return enviar(eu.socket, 'error', { code: 'cloud_empty', message: eu.contaUser ? 'A conta "' + eu.contaUser + '" ainda não tem save na nuvem. Toque ENVIAR SAVE P/ NUVEM.' : 'Entre numa conta primeiro — sem conta, a nuvem é só deste personagem.' });
   enviar(eu.socket, 'cloud_save', { save: n.save, savedAt: n.savedAt, level: n.level, cls: n.cls });
 }
 /* =====================================================================
@@ -1801,7 +1845,7 @@ function recuperacaoSetup(eu, d) {
     message: 'Guarde o código fora do jogo. Gerar outro invalida este.' });
 }
 function recuperacaoRequest(eu, d) {
-  const user = String(d.user || '').toLowerCase();
+  const user = normalizarUsuario(d.user);
   const email = cleanText(d.email, 80).toLowerCase();
   const conta = contas[user];
   // Sem servico de e-mail configurado no servidor: nao finge envio.
@@ -1818,7 +1862,7 @@ function recuperacaoRequest(eu, d) {
     message: 'Use o código de recuperação guardado.' });
 }
 function recuperacaoReset(eu, d) {
-  const user = String(d.user || '').toLowerCase();
+  const user = normalizarUsuario(d.user);
   const code = String(d.code || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
   const newPass = String(d.newPass || '');
   const chave = eu.ip + ':' + user, agora = Date.now();
@@ -2341,7 +2385,7 @@ const servidor = http.createServer((req, res) => {
     if (rota === '/ranking') return res.end(JSON.stringify({ online, ranking: rankingTop(), season: seasonAtual() }));
     if (rota === '/online') return res.end(JSON.stringify({ online,
       players: jogadoresOnline().map(j => ({ name: j.name, level: j.level, cls: j.cls })) }));
-    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-22-online-fx-20hz', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow','fx_eventos','snapshot_20hz','interesse_95'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
+    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-22-contas-nuvem', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow','fx_eventos','snapshot_20hz','interesse_95','contas_multi_sessao','usuario_normalizado'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Reinos Voxel — servidor multiplayer online. Jogadores: ' + online);
