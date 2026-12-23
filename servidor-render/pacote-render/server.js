@@ -36,7 +36,7 @@ const path = require('path');
 
 const PORT = process.env.PORT || 8080;
 const SAVE_FILE = process.env.JOGADORES_FILE || path.join(__dirname, 'jogadores.json');
-const TICK_MS = 100;               // 10 snapshots/segundo
+const TICK_MS = 50;                // 20 snapshots/segundo (menos delay; payload enxuto por raio)
 const WORLD = 378;                 // limite do mapa (±378, igual ao cliente BOUND=380)
 const MAX_FRAME = 262144; /* save na nuvem cabe numa mensagem */           // mesmo teto do cliente (NET_MAX_MSG)
 const CLASS_SPEED = { guerreiro: 6.3, patrulheiro: 7.0, ronin: 7.5, mago: 6.6, necromante: 6.5, arcano: 7.1, druida: 6.9, marionetes: 7.1, paladino: 6.9, cronomante: 7.1, engenheiro: 6.9, pirata: 7.1, berserker: 6.5, xama: 6.7, duelista: 7.9 };
@@ -45,7 +45,7 @@ const SPAWN = { x: 0, z: 182 };    // vila do Vale (spawn do cliente)
 const MAX_CONN = 200;              // teto total de conexões
 const MAX_CONN_IP = 5;             // teto por IP (família/casa ok, flood não)
 const HELLO_TIMEOUT_MS = 10000;    // conectou e não disse hello: cai
-const IDLE_TIMEOUT_MS = 90000;     // sem nenhuma mensagem: cai
+const IDLE_TIMEOUT_MS = 150000;    // sem mensagem nem pong: cai (ping do servidor mantem vivo)
 const PARTY_MAX = 4;
 const INVITE_TTL_MS = 60000;
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '').split(',').map(s => s.trim()).filter(Boolean);
@@ -162,7 +162,7 @@ function snapshot(para) {
     if (!j.id) continue;
     players.push({
       id: j.id, name: j.name, cls: j.cls, guild: j.guild || '', title: j.title || '',
-      x: +j.x.toFixed(2), z: +j.z.toFixed(2), angle: +j.angle.toFixed(3),
+      x: +j.x.toFixed(2), z: +j.z.toFixed(2), vx: +(j.vx||0).toFixed(2), vz: +(j.vz||0).toFixed(2), angle: +j.angle.toFixed(3),
       level: j.level, hp: j.hp, maxHp: j.maxHp, status: j.status || 'online',
       skin: j.skin || 'padrao', cape: (j.cape == null ? null : j.cape), armorCol: (j.armorCol == null ? null : j.armorCol),
       attack: !!j.flags.attack, block: !!j.flags.block, skill: !!j.flags.skill, eq: (typeof j.eq === 'number' ? j.eq : -1),
@@ -264,7 +264,7 @@ const TIPOS_SRV = {
   serafimCaido:[620,4.6,48,300],
   royalslime:[120,2.4,14,40],bombgolem:[300,2.3,27,88],crystalbat:[135,5.3,25,84,1]
 };
-const SPAWN_SRV = { capPerto: 8, capTotal: 40, intervalo: 2.2, aggro: 11.5, leashDist: 21, leashCasa: 40, perseguidores: 6, persegueMax: 14 };
+const SPAWN_SRV = { capPerto: 10, capTotal: 44, intervalo: 1.4, aggro: 11.5, leashDist: 21, leashCasa: 40, perseguidores: 6, persegueMax: 14 };
 const inimigos = new Map();       // id -> monstro simulado
 let inimigoSeq = 0, spawnAcum = 0;
 const chefaoRespawn = [0, 0, 0, 0, 0, 0, 0, 0];
@@ -328,16 +328,29 @@ function criarInimigo(type, x, z, opts) {
   inimigos.set(e.id, e);
   return e;
 }
+const RAIO_INTERESSE = 95; // so mobs perto de quem recebe: payload leve e os mesmos mobs pros dois juntos
 function listaInimigos(para) {
-  const out = [];
+  const cand = [];
   for (const e of inimigos.values()) {
     if (e.inst && (!para || para.partyId !== e.inst)) continue; // masmorra em grupo: so o grupo ve
-    out.push({ id: e.id, type: e.type, x: +e.x.toFixed(2), z: +e.z.toFixed(2), angle: +e.angle.toFixed(2),
-      hp: Math.ceil(e.hp), maxHp: e.maxHp, level: e.level, region: e.region,
-      elite: e.elite ? 1 : 0, boss: e.boss ? 1 : 0, mini: e.mini ? 1 : 0, name: e.name, aggro: e.aggro ? 1 : 0 });
-    if (out.length >= 64) break;
+    const d = para ? Math.hypot(e.x - para.x, e.z - para.z) : 0;
+    if (para && !e.inst && !(e.boss || e.mini) && d > RAIO_INTERESSE) continue; // chefao/mini sempre (marcador no mapa)
+    cand.push([d, e]);
   }
-  return out;
+  cand.sort((a, b) => a[0] - b[0]); // mais perto primeiro: corte nunca some com o mob da frente
+  return cand.slice(0, 48).map(([, e]) => ({ id: e.id, type: e.type,
+    x: +e.x.toFixed(2), z: +e.z.toFixed(2), vx: +(e.vx||0).toFixed(2), vz: +(e.vz||0).toFixed(2),
+    angle: +e.angle.toFixed(2), hp: Math.ceil(e.hp), maxHp: e.maxHp, level: e.level, region: e.region,
+    elite: e.elite ? 1 : 0, boss: e.boss ? 1 : 0, mini: e.mini ? 1 : 0, name: e.name, aggro: e.aggro ? 1 : 0 }));
+}
+/* efeito de habilidade/ataque pros outros verem: quem, classe, tipo do
+   golpe, onde e pra onde. So quem esta perto recebe (raio 95). */
+function broadcastFx(eu, hitKind, alvo) {
+  const d = { kind: 'fx', fromId: eu.id, from: eu.name, cls: eu.cls, hitKind,
+    x: +eu.x.toFixed(2), z: +eu.z.toFixed(2), angle: +eu.angle.toFixed(3) };
+  if (alvo) { d.targetId = alvo.id; d.tx = +alvo.x.toFixed(2); d.tz = +alvo.z.toFixed(2); }
+  for (const [s2, j] of clientes)
+    if (j.id && j !== eu && Math.hypot(j.x - eu.x, j.z - eu.z) <= RAIO_INTERESSE) enviar(s2, 'event', d);
 }
 function jogadoresOnline() { return [...clientes.values()].filter(j => j.id); }
 function diretorSpawn(dt) {
@@ -353,7 +366,7 @@ function diretorSpawn(dt) {
     for (const e of inimigos.values()) if (!e.boss && Math.hypot(e.x - j.x, e.z - j.z) < 35) perto++;
     if (perto >= SPAWN_SRV.capPerto) continue;
     for (let tent = 0; tent < 12; tent++) {
-      const a = Math.random() * Math.PI * 2, r = 20 + Math.random() * 10;  // nasce longe: sem aggro instantaneo
+      const a = Math.random() * Math.PI * 2, r = 16 + Math.random() * 8;  // nasce a vista dos dois, sem aggro instantaneo
       const x = clamp(j.x + Math.cos(a) * r, -376, 376), z = clamp(j.z + Math.sin(a) * r, -376, 376);
       if (Math.hypot(x - SAFE.x, z - SAFE.z) < SAFE.r + 7) continue;
       if (typeof dentroEstruturaSrv === 'function' && dentroEstruturaSrv(x, z)) continue; // arena/treino/torre/POI: sem mob dentro
@@ -465,7 +478,7 @@ function simularMundo(dt) {
       const alcance = e.ranged ? 11 : ((e.boss || e.mini) ? 3.4 : 2.3);
       if (d < alcance && e.atkCd <= 0 && !alvoSeguro) {
         e.atkCd = e.ranged ? 2.1 : 1.15;
-        enviar(alvo.socket, 'event', { kind: 'enemy_hit', dmg: Math.round(e.dmg), from: e.name, ranged: e.ranged ? 1 : 0 });
+        enviar(alvo.socket, 'event', { kind: 'enemy_hit', dmg: Math.round(e.dmg), from: e.name, ranged: e.ranged ? 1 : 0, id: e.id, type: e.type, x: +e.x.toFixed(2), z: +e.z.toFixed(2) });
       }
     } else if (dCasa > 3) {
       const dx = e.homeX - e.x, dz = e.homeZ - e.z, d = Math.max(0.01, dCasa);
@@ -477,6 +490,7 @@ function simularMundo(dt) {
       vx = Math.sin(e.wanderA) * e.speed * 0.3; vz = Math.cos(e.wanderA) * e.speed * 0.3;
       e.angle = e.wanderA; andando = true;
     }
+    e.vx = andando ? vx : 0; e.vz = andando ? vz : 0;
     if (andando) {
       e.x = clamp(e.x + vx * dt, -376, 376);
       e.z = clamp(e.z + vz * dt, -376, 376);
@@ -556,6 +570,7 @@ function acertarInimigo(eu, d) {
   }
   if (e.semanal && e.participantes) e.participantes.add(eu.id);
   e.hp -= dmg;
+  broadcastFx(eu, GOLPE_SRV[d.kind] ? d.kind : 'basic', e);
   e.aggro = true; e.alvoId = eu.id; e.chaseT = 0;
   if (e.hp > 0) return;
   inimigos.delete(e.id);
@@ -2326,7 +2341,7 @@ const servidor = http.createServer((req, res) => {
     if (rota === '/ranking') return res.end(JSON.stringify({ online, ranking: rankingTop(), season: seasonAtual() }));
     if (rota === '/online') return res.end(JSON.stringify({ online,
       players: jogadoresOnline().map(j => ({ name: j.name, level: j.level, cls: j.cls })) }));
-    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-22-duelo-arena-fisica', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
+    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-22-online-fx-20hz', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow','fx_eventos','snapshot_20hz','interesse_95'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Reinos Voxel — servidor multiplayer online. Jogadores: ' + online);
@@ -2375,7 +2390,12 @@ servidor.on('upgrade', (req, socket) => {
       }
       // mesma personagem já conectada (com token válido): derruba a antiga
       for (const [s, j] of clientes) {
-        if (j !== eu && j.id === charId) { try { s.end(); } catch {} }
+        if (j !== eu && j.id === charId) {
+          // avisa a sessao antiga: cliente NAO deve reconectar sozinho
+          // (duas abas/aparelhos se derrubando em loop = conectando/desconectando)
+          enviar(s, 'error', { code: 'session_replaced', message: 'Este personagem entrou em outra aba/aparelho.' });
+          try { s.end(); } catch {}
+        }
       }
       const ch = (d.character && typeof d.character === 'object') ? d.character : {};
       eu.id = charId;
@@ -2463,7 +2483,11 @@ servidor.on('upgrade', (req, socket) => {
         if (len > 1) { mx /= len; mz /= len; }
         eu.mx = mx; eu.mz = mz;
         const skillNova = !!d.skill && !(eu.flags && eu.flags.skill);
+        const fxKind = (!!d.ult && !(eu.flags && eu.flags.ult)) ? 'ult'
+          : skillNova ? 'skill'
+          : (!!d.attack && !(eu.flags && eu.flags.attack)) ? 'basic' : null;
         eu.flags = { attack: !!d.attack, block: !!d.block, skill: !!d.skill, ult: !!d.ult, dash: !!d.dash, jump: !!d.jump, emote: !!d.emote };
+        if (fxKind && agora - (eu.ultimoFx || 0) > 110) { eu.ultimoFx = agora; broadcastFx(eu, fxKind, null); }
         /* Cronomante: Parada no Tempo (cd 8s) e Engenheiro: Torreta (cd 9s)
            avisam os outros p/ verem o efeito; dano entra pelo golpe
            autoritativo (skill/pet). Sem cura/invocacao viva. */
@@ -2497,6 +2521,7 @@ servidor.on('upgrade', (req, socket) => {
             eu.hp += cura; eu.hpCredito -= cura;
           }
         }
+        const px0 = eu.x, pz0 = eu.z;
         if (dt > 0) {
           const speed = CLASS_SPEED[eu.cls] * SPEED_TOLERANCE;
           if (Number.isFinite(+d.x) && d.x !== null && Number.isFinite(+d.z) && d.z !== null) {
@@ -2513,11 +2538,17 @@ servidor.on('upgrade', (req, socket) => {
             eu.z = clamp(eu.z + mz * speed * dt, -WORLD, WORLD);
           }
           if (len > 0.05) eu.angle = Math.atan2(mx, mz);
+          eu.vx = (eu.x - px0) / dt; eu.vz = (eu.z - pz0) / dt;
         }
         break;
       }
       case 'action': {
+        const fxKindA = (!!d.ult && !(eu.flags && eu.flags.ult)) ? 'ult'
+          : (!!d.skill && !(eu.flags && eu.flags.skill)) ? 'skill'
+          : (!!d.attack && !(eu.flags && eu.flags.attack)) ? 'basic' : null;
         eu.flags = { attack: !!d.attack, block: !!d.block, skill: !!d.skill, ult: !!d.ult, dash: !!d.dash, jump: !!d.jump, emote: !!d.emote };
+        const agoraA = Date.now();
+        if (fxKindA && agoraA - (eu.ultimoFx || 0) > 110) { eu.ultimoFx = agoraA; broadcastFx(eu, fxKindA, null); }
         break;
       }
       case 'chat': {
@@ -2736,7 +2767,7 @@ servidor.on('upgrade', (req, socket) => {
         try { socket.write(Buffer.concat([Buffer.from([0x8a, payload.length]), payload])); } catch {}
         continue;
       }
-      if (opcode === 10) continue;
+      if (opcode === 10) { eu.ultimoVisto = Date.now(); continue; } // pong = vivo, mesmo com aba em segundo plano
       if (opcode === 1 || opcode === 2) { fragOp = opcode; fragPartes = [payload]; fragTam = len; }
       else if (opcode === 0 && fragOp !== null) { fragPartes.push(payload); fragTam += len; }
       else return socket.destroy();
@@ -2796,5 +2827,10 @@ setInterval(() => {
   if (online) for (const [s, j] of clientes) if (j.id) enviar(s, 'snapshot', snapshot(j));
 }, TICK_MS);
 setInterval(() => { for (const pid of grupos.keys()) avisarGrupo(pid); }, 2000); // HP do grupo vivo
+setInterval(() => { // heartbeat: ping WS a cada 25s; navegador responde pong sozinho
+  for (const [s, j] of clientes) if (j.id && !s.destroyed && s.writable) {
+    try { s.write(Buffer.from([0x89, 0])); } catch {}
+  }
+}, 25000);
 
 servidor.listen(PORT, () => console.log('Reinos Voxel multiplayer (mundo compartilhado + contas/nuvem/ranking) na porta ' + PORT));
