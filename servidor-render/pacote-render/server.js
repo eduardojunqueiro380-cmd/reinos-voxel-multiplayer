@@ -912,6 +912,29 @@ function guildaExtra(nome) {
 }
 /* ---- 18: lista online + ir ate o amigo ---- */
 const CLS_NOMES = { guerreiro: 'Guerreiro', patrulheiro: 'Patrulheiro', ronin: 'Ronin do Véu', mago: 'Mago Arcano', necromante: 'Necromante', arcano: 'Cronomante', druida: 'Engenheiro', marionetes: 'Cronomante', paladino: 'Engenheiro', cronomante: 'Cronomante', engenheiro: 'Engenheiro', pirata: 'Pirata', berserker: 'Berserker', xama: 'Xamã', duelista: 'Duelista' };
+
+/* Busca de amigo tolerante (2026-12-22): nome pode ter sido ajustado
+   pelo servidor (Vitinho -> Vitinho2), digitado sem acento/espaco ou
+   so o comeco. Exato primeiro; depois normalizado; depois prefixo
+   unico. Erro diz quem esta online p/ nao parecer "server diferente". */
+function normNome(v){return String(v||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[^a-z0-9]/g,'');}
+function acharOnline(nome){
+  const bruto=String(nome||'').trim(); if(!bruto) return null;
+  const exato=porNome.get(bruto.toLowerCase()); if(exato) return exato;
+  const alvo=normNome(bruto); if(alvo.length<3) return null;
+  const js=jogadoresOnline();
+  let m=js.filter(j=>normNome(j.name)===alvo);
+  if(m.length===1) return m[0];
+  m=js.filter(j=>normNome(j.name).replace(/[0-9]+$/,'')===alvo);
+  if(m.length===1) return m[0];
+  m=js.filter(j=>normNome(j.name).startsWith(alvo));
+  return m.length===1?m[0]:null;
+}
+function erroNaoOnline(eu,tipo,extra){
+  const nomes=jogadoresOnline().filter(j=>j!==eu).map(j=>j.name);
+  enviar(eu.socket,tipo,Object.assign({},extra||{},{message:'Amigo não está online neste servidor agora.'+
+    (nomes.length?' Online aqui: '+nomes.slice(0,8).join(', ')+'. Confira o nome exato e se ele tocou CONECTAR no ONLINE.':' Ninguém mais conectado aqui — ele precisa abrir o jogo e tocar CONECTAR no ONLINE.')}));
+}
 function listaOnline(eu) {
   const list = jogadoresOnline().map(j => ({
     name: j.name, cls: j.cls, clsName: CLS_NOMES[j.cls] || j.cls, level: j.level,
@@ -923,8 +946,8 @@ function listaOnline(eu) {
 function teleportAmigo(eu, d) {
   const agora = Date.now();
   if (agora - (eu.ultimoTeleport || 0) < 30000) return enviar(eu.socket, 'error', { message: 'Espere um pouco p/ ir até outro amigo (30s).' });
-  const alvo = porNome.get(String(d.targetName || '').toLowerCase());
-  if (!alvo || alvo === eu) return enviar(eu.socket, 'error', { message: 'Amigo não está online.' });
+  const alvo = acharOnline(d.targetName);
+  if (!alvo || alvo === eu) return erroNaoOnline(eu, 'error');
   if (eu.pvp || alvo.pvp) return enviar(eu.socket, 'error', { message: 'Não dá p/ teleportar durante duelo.' });
   eu.ultimoTeleport = agora; eu.ultimoSalto = agora;
   eu.x = clamp(alvo.x + 2.5, -WORLD, WORLD); eu.z = clamp(alvo.z + 2.5, -WORLD, WORLD);
@@ -935,10 +958,10 @@ function teleportAmigo(eu, d) {
 const ARENA = { x: -262, z: 262 };
 function pvpConvidar(eu, d) {
   const agora = Date.now();
-  if (agora - (eu.ultimoConvite || 0) < 3000) return;
+  if (agora - (eu.ultimoConvite || 0) < 3000) return enviar(eu.socket, 'error', { message: 'Espere 3s p/ convidar de novo.' });
   eu.ultimoConvite = agora;
-  const alvo = porNome.get(String(d.targetName || '').toLowerCase());
-  if (!alvo || alvo === eu) return enviar(eu.socket, 'error', { message: 'Jogador não encontrado online.' });
+  const alvo = acharOnline(d.targetName);
+  if (!alvo || alvo === eu) return erroNaoOnline(eu, 'error');
   if (eu.pvp || alvo.pvp) return enviar(eu.socket, 'error', { message: 'Alguém já está em duelo.' });
   alvo.pvpConvite = { de: eu.id, ate: agora + INVITE_TTL_MS };
   enviar(alvo.socket, 'pvp', { kind: 'invite', from: eu.name });
@@ -2132,7 +2155,7 @@ function trocaDevolver(paraId, motivo) {
   return t;
 }
 function trocaOferecer(eu, d) {
-  const alvo = porNome.get(String(d.targetName || '').toLowerCase());
+  const alvo = acharOnline(d.targetName);
   if (!alvo || alvo === eu)
     return enviar(eu.socket, 'trade', { kind: 'error', message: 'Troca: jogador precisa estar online.' });
   const gold = clamp(Math.floor(+d.gold) || 0, 0, 1000000);
@@ -2187,7 +2210,7 @@ setInterval(() => {
 
 /* ---- espectador / visita / arena fisica / emblema ---- */
 function espectadorStart(eu, d) {
-  const alvo = porNome.get(String(d.targetName || '').toLowerCase());
+  const alvo = acharOnline(d.targetName);
   if (!alvo || alvo === eu)
     return enviar(eu.socket, 'spectator', { message: 'Amigo não está online p/ assistir.' });
   eu.espectandoId = alvo.id;
@@ -2209,7 +2232,7 @@ setInterval(() => {
 }, 1000);
 function visitaCasa(eu, d) {
   const alvoNome = cleanName(d.targetName) || '';
-  const alvo = porNome.get(alvoNome.toLowerCase());
+  const alvo = acharOnline(alvoNome);
   const salvo = alvo ? null : acharCharPorNome(alvoNome);
   if (!alvo && !salvo)
     return enviar(eu.socket, 'house_visit', { message: 'Amigo não encontrado (precisa ter entrado online uma vez).' });
@@ -2221,9 +2244,9 @@ function visitaCasa(eu, d) {
     body: eu.name + ' foi visitar sua casa.', key: 'visit-' + eu.id + '-' + Date.now() });
 }
 function arenaDuelInvite(eu, d) {
-  const alvo = porNome.get(String(d.targetName || '').toLowerCase());
+  const alvo = acharOnline(d.targetName);
   if (!alvo || alvo === eu)
-    return enviar(eu.socket, 'arena_duel', { kind: 'error', message: 'Amigo não está online p/ a arena.' });
+    return erroNaoOnline(eu, 'arena_duel', { kind: 'error' });
   eu.arenaFisica = true; alvo.arenaFisica = true;
   alvo.arenaConvite = { de: eu.id, ate: Date.now() + INVITE_TTL_MS, weather: cleanText(d.weather, 24) };
   enviar(eu.socket, 'arena_duel', { kind: 'invited', message: 'Chamada p/ arena enviada p/ ' + alvo.name + '.' });
@@ -2288,7 +2311,7 @@ const servidor = http.createServer((req, res) => {
     if (rota === '/ranking') return res.end(JSON.stringify({ online, ranking: rankingTop(), season: seasonAtual() }));
     if (rota === '/online') return res.end(JSON.stringify({ online,
       players: jogadoresOnline().map(j => ({ name: j.name, level: j.level, cls: j.cls })) }));
-    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-22-cronomante-engenheiro-economia', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
+    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-22-busca-amigo-online', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Reinos Voxel — servidor multiplayer online. Jogadores: ' + online);
@@ -2514,7 +2537,7 @@ servidor.on('upgrade', (req, socket) => {
         break;
       }
       case 'report': {
-        const alvo = porNome.get(String(d.targetName || '').toLowerCase());
+        const alvo = acharOnline(d.targetName);
         if (!alvo || alvo === eu) { enviar(socket, 'error', { message: 'Jogador não encontrado online.' }); break; }
         let reg = denuncias.get(alvo.id);
         if (!reg) { reg = { de: new Set(), ate: 0 }; denuncias.set(alvo.id, reg); }
@@ -2528,7 +2551,7 @@ servidor.on('upgrade', (req, socket) => {
         const agora = Date.now();
         if (agora - eu.ultimoConvite < 3000) return;
         eu.ultimoConvite = agora;
-        const alvo = porNome.get(String(d.targetName || '').toLowerCase());
+        const alvo = acharOnline(d.targetName);
         if (!alvo || alvo === eu) { enviar(socket, 'error', { message: 'Jogador não encontrado online.' }); break; }
         if (eu.partyId && (grupos.get(eu.partyId) || new Set()).size >= PARTY_MAX) {
           enviar(socket, 'error', { message: 'Grupo cheio (máx. ' + PARTY_MAX + ').' }); break;
@@ -2575,7 +2598,7 @@ servidor.on('upgrade', (req, socket) => {
         const agora = Date.now();
         if (agora - eu.ultimoConvite < 3000) return;
         eu.ultimoConvite = agora;
-        const alvo = porNome.get(String(d.targetName || '').toLowerCase());
+        const alvo = acharOnline(d.targetName);
         if (!eu.guild) { enviar(socket, 'error', { message: 'Você ainda não tem guilda.' }); break; }
         if (!alvo || alvo === eu) { enviar(socket, 'error', { message: 'Jogador não encontrado online.' }); break; }
         alvo.convite = { de: eu.id, kind: 'guilda', guild: eu.guild, ate: agora + INVITE_TTL_MS };
