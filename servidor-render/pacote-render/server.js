@@ -156,6 +156,130 @@ function enviar(socket, t, d) {
 function broadcast(t, d, exceto) {
   for (const [s, j] of clientes) if (j.id && s !== exceto) enviar(s, t, d);
 }
+
+/* =====================================================================
+   PETS + LOTES DE CASA (2026-12-23, pedido do Eduardo)
+   Causa: snapshot nao levava pet nenhum (pet do outro invisivel) e a
+   casa era um lote unico fixo (0,120) p/ todo mundo / visita sempre
+   no mesmo lugar. Agora: pet validado no snapshot (forma/nivel/cor/
+   posicao; cliente antigo ganha Fagulha padrao ao lado do dono) e
+   bairro de lotes: cada dono com casa ganha lote proprio persistido
+   em salvos[charId].casa; lista de casas vai em 'houses' (welcome +
+   mudanca), visita teleporta p/ o lote DO DONO com decor/nivel.
+   ===================================================================== */
+const LOTES_CASA = (() => {
+  const lotes = [{ x: 0, z: 120 }];               // lote 0: o de sempre (norte da vila)
+  for (const x of [34, 68, 102, -102]) lotes.push({ x, z: 120 });
+  for (const z of [86, 52, 18, -16, -50])
+    for (const x of [-102, -68, -34, 0, 34, 68, 102]) {
+      if (z === 86 && x < 0) continue;            // arena (-58,108) + guilda (-30,104)
+      if (z === 52 && x === -34) continue;        // circulo do REI GOBLIN (-40,48)
+      lotes.push({ x, z });
+    }
+  return lotes;                                    // 38 lotes, espacamento 34x34
+})();
+function casaPublica(charId, reg) {
+  const c = reg && reg.casa;
+  if (!c || !c.owned || !LOTES_CASA[c.lote]) return null;
+  const L = LOTES_CASA[c.lote];
+  return { ownerId: charId, ownerName: reg.name || '', lot: c.lote, x: L.x, z: L.z,
+    level: clamp(Math.floor(+c.level) || 0, 0, 5),
+    decor: Array.isArray(c.decor) ? c.decor.slice(0, 24) : [],
+    furniture: (c.furniture && typeof c.furniture === 'object') ? c.furniture : {},
+    roof: (typeof c.roof === 'number' && isFinite(c.roof)) ? clamp(Math.round(c.roof), 0, 16777215) : null,
+    wall: (typeof c.wall === 'number' && isFinite(c.wall)) ? clamp(Math.round(c.wall), 0, 16777215) : null,
+    sign: typeof c.sign === 'string' ? c.sign.slice(0, 28) : '' };
+}
+function listaCasas() {
+  const out = [];
+  for (const [id, reg] of Object.entries(salvos)) {
+    const c = casaPublica(id, reg);
+    if (c) out.push(c);
+    if (out.length >= 64) break;
+  }
+  return out;
+}
+function loteLivre(excetoId) {
+  const usados = new Set();
+  for (const [id, reg] of Object.entries(salvos))
+    if (id !== excetoId && reg && reg.casa && reg.casa.owned) usados.add(reg.casa.lote);
+  for (let i = 0; i < LOTES_CASA.length; i++) if (!usados.has(i)) return i;
+  return -1;
+}
+/* sincroniza casa declarada pelo cliente (hello/input/house_sync).
+   Lote e do SERVIDOR: 1o dono com casa pega o lote 0, proximos os
+   seguintes; lote nunca muda depois de dado (persistido). */
+function casaSincronizar(eu, h) {
+  if (!h || typeof h !== 'object') return false;
+  const reg = salvos[eu.id] || (salvos[eu.id] = { name: eu.name });
+  const antes = JSON.stringify(reg.casa || null);
+  if (h.owned) {
+    let lote = (reg.casa && reg.casa.owned && LOTES_CASA[reg.casa.lote]) ? reg.casa.lote : loteLivre(eu.id);
+    if (lote < 0) { enviar(eu.socket, 'houses', { list: listaCasas(), mine: null,
+      message: 'Bairro cheio por enquanto: todos os lotes têm dono.' }); return false; }
+    const decor = [];
+    const fonteDecor = Array.isArray(h.decor) ? h.decor
+      : (h.decor && typeof h.decor === 'object') ? Object.keys(h.decor).filter(k => h.decor[k]) : [];
+    for (const k of fonteDecor.slice(0, 24))
+      if (typeof k === 'string' && /^[a-z0-9_]{1,24}$/i.test(k)) decor.push(k);
+    const furniture = {};
+    if (h.furniture && typeof h.furniture === 'object')
+      for (const k of Object.keys(h.furniture).slice(0, 24))
+        if (/^[a-z0-9_]{1,24}$/i.test(k)) furniture[k] = !!h.furniture[k];
+    reg.casa = { owned: true, lote, level: clamp(Math.floor(+h.level) || 0, 0, 5), decor, furniture,
+      roof: (typeof h.roof === 'number' && isFinite(h.roof)) ? clamp(Math.round(h.roof), 0, 16777215) : (reg.casa && reg.casa.roof) ?? null,
+      wall: (typeof h.wall === 'number' && isFinite(h.wall)) ? clamp(Math.round(h.wall), 0, 16777215) : (reg.casa && reg.casa.wall) ?? null,
+      sign: typeof h.sign === 'string' ? h.sign.replace(/[<>&"'`]/g, '').slice(0, 28) : ((reg.casa && reg.casa.sign) || '') };
+  } else if (h.owned === false && reg.casa && reg.casa.owned && h.release === true) {
+    delete reg.casa;   // so libera lote com pedido explicito (save velho nao apaga casa)
+  }
+  eu.casa = casaPublica(eu.id, reg);
+  if (JSON.stringify(reg.casa || null) !== antes) {
+    salvar();
+    broadcast('houses', { list: listaCasas() });
+    enviar(eu.socket, 'houses', { list: listaCasas(), mine: eu.casa });
+    return true;
+  }
+  return false;
+}
+/* pet declarado (hello ch.pet / input d.pet; aliases petForm etc.).
+   Sem declaracao: Fagulha padrao forma 0 ao lado do dono (cliente
+   antigo passa a ter pet visivel p/ os outros). */
+function petSincronizar(eu, pet, ch) {
+  const p = (pet && typeof pet === 'object') ? pet : null;
+  const base = eu.pet || { form: 0, level: 1, color: null, kind: 'fagulha', x: null, z: null, y: 1.6, angle: 0 };
+  if (p) {
+    if (p.form != null && isFinite(+p.form)) base.form = clamp(Math.floor(+p.form), 0, 4);
+    if (p.level != null && isFinite(+p.level)) base.level = clamp(Math.floor(+p.level), 1, 50);
+    if (p.color === null || (typeof p.color === 'number' && isFinite(p.color)))
+      base.color = p.color === null ? null : clamp(Math.round(p.color), 0, 16777215);
+    if (typeof p.kind === 'string' && /^[a-z0-9_-]{1,24}$/i.test(p.kind)) base.kind = p.kind;
+    if (typeof p.name === 'string') base.name = p.name.replace(/[<>&"'`]/g, '').slice(0, 20);
+    if (Number.isFinite(+p.x) && p.x !== null && Number.isFinite(+p.z) && p.z !== null) {
+      const dx = +p.x - eu.x, dz = +p.z - eu.z, d = Math.hypot(dx, dz);
+      if (d <= 32) { base.x = +p.x; base.z = +p.z; }
+      else { base.x = eu.x + dx / d * 32; base.z = eu.z + dz / d * 32; }
+    }
+    if (p.y != null && isFinite(+p.y)) base.y = clamp(+p.y, 0, 12);
+    if (p.angle != null && isFinite(+p.angle)) base.angle = +p.angle;
+  } else if (ch && typeof ch === 'object') {
+    if (ch.petForm != null && isFinite(+ch.petForm)) base.form = clamp(Math.floor(+ch.petForm), 0, 4);
+    if (ch.petLevel != null && isFinite(+ch.petLevel)) base.level = clamp(Math.floor(+ch.petLevel), 1, 50);
+    if (typeof ch.petColor === 'number' && isFinite(ch.petColor)) base.color = clamp(Math.round(ch.petColor), 0, 16777215);
+    if (typeof ch.petKind === 'string' && /^[a-z0-9_-]{1,24}$/i.test(ch.petKind)) base.kind = ch.petKind;
+  }
+  eu.pet = base;
+}
+function petPublico(j) {
+  const p = j.pet || { form: 0, level: 1, color: null, kind: 'fagulha', x: null, z: null, y: 1.6, angle: 0 };
+  const temPos = Number.isFinite(p.x) && Number.isFinite(p.z) && Math.hypot(p.x - j.x, p.z - j.z) <= 40;
+  const px = temPos ? p.x : j.x - Math.sin(j.angle || 0) * 2.2 + 1.4;
+  const pz = temPos ? p.z : j.z - Math.cos(j.angle || 0) * 2.2;
+  return { form: p.form | 0, level: p.level | 0, color: (p.color == null ? null : p.color),
+    kind: p.kind || 'fagulha', name: p.name || '',
+    x: +px.toFixed(2), z: +pz.toFixed(2), y: +(p.y == null ? 1.6 : p.y).toFixed(2),
+    angle: +(p.angle || 0).toFixed(3) };
+}
 function snapshot(para) {
   const players = [];
   for (const j of clientes.values()) {
@@ -166,7 +290,9 @@ function snapshot(para) {
       level: j.level, hp: j.hp, maxHp: j.maxHp, status: j.status || 'online',
       skin: j.skin || 'padrao', cape: (j.cape == null ? null : j.cape), armorCol: (j.armorCol == null ? null : j.armorCol),
       attack: !!j.flags.attack, block: !!j.flags.block, skill: !!j.flags.skill, eq: (typeof j.eq === 'number' ? j.eq : -1),
-      ult: !!j.flags.ult, dash: !!j.flags.dash, jump: !!j.flags.jump, emote: !!j.flags.emote
+      ult: !!j.flags.ult, dash: !!j.flags.dash, jump: !!j.flags.jump, emote: !!j.flags.emote,
+      pet: petPublico(j),
+      house: j.casa ? { lot: j.casa.lot, x: j.casa.x, z: j.casa.z, level: j.casa.level } : null
     });
   }
   return { players, enemies: listaInimigos(para), nextEventAt: proximoEventoEm, eventName: eventoAtual ? eventoAtual.nome : null };
@@ -2324,10 +2450,15 @@ function visitaCasa(eu, d) {
   const salvo = alvo ? null : acharCharPorNome(alvoNome);
   if (!alvo && !salvo)
     return enviar(eu.socket, 'house_visit', { message: 'Amigo não encontrado (precisa ter entrado online uma vez).' });
-  // casa fica no lote norte da vila (HOUSE_POS do cliente: 0,120; portao sul)
-  eu.x = 2.5; eu.z = 128; eu.ultimoSalto = Date.now();
-  enviar(eu.socket, 'house_visit', { targetName: alvo ? alvo.name : salvo.name, x: eu.x, z: eu.z,
-    message: 'visitando a casa de ' + (alvo ? alvo.name : salvo.name) + ' (lote norte da vila)' });
+  const donoId = alvo ? alvo.id : salvo.id;
+  const casa = casaPublica(donoId, salvos[donoId]);
+  if (!casa)
+    return enviar(eu.socket, 'house_visit', { targetName: alvo ? alvo.name : salvo.name, house: null,
+      message: (alvo ? alvo.name : salvo.name) + ' ainda não tem casa comprada.' });
+  eu.x = casa.x + 2.5; eu.z = casa.z + 8; eu.ultimoSalto = Date.now();   // portao sul do lote DO DONO
+  enviar(eu.socket, 'house_visit', { targetName: casa.ownerName, x: eu.x, z: eu.z, house: casa,
+    lot: casa.lot, houseX: casa.x, houseZ: casa.z,
+    message: 'visitando a casa de ' + casa.ownerName + ' (lote ' + (casa.lot + 1) + ' do bairro)' });
   if (alvo) enviar(alvo.socket, 'notification', { title: '⌂ Visita em casa',
     body: eu.name + ' foi visitar sua casa.', key: 'visit-' + eu.id + '-' + Date.now() });
 }
@@ -2399,7 +2530,7 @@ const servidor = http.createServer((req, res) => {
     if (rota === '/ranking') return res.end(JSON.stringify({ online, ranking: rankingTop(), season: seasonAtual() }));
     if (rota === '/online') return res.end(JSON.stringify({ online,
       players: jogadoresOnline().map(j => ({ name: j.name, level: j.level, cls: j.cls })) }));
-    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-22-chefoes-sempre', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow','fx_eventos','snapshot_20hz','interesse_95','contas_multi_sessao','usuario_normalizado','chefoes_sempre'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
+    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-23-pets-lotes', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow','fx_eventos','snapshot_20hz','interesse_95','contas_multi_sessao','usuario_normalizado','chefoes_sempre','pets_snapshot','lotes_casa'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Reinos Voxel — servidor multiplayer online. Jogadores: ' + online);
@@ -2479,6 +2610,7 @@ servidor.on('upgrade', (req, socket) => {
       eu.cape = (typeof ch.cape === 'number' && isFinite(ch.cape)) ? clamp(Math.round(ch.cape), 0, 16777215) : null;
       eu.armorCol = (typeof ch.armorCol === 'number' && isFinite(ch.armorCol)) ? clamp(Math.round(ch.armorCol), 0, 16777215) : null;
       eu.title = typeof ch.title === 'string' ? ch.title.replace(/[<>&"'`]/g, '').slice(0, 28) : '';
+      petSincronizar(eu, ch.pet, ch);
       const codConvite = String(d.inviteCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
       if (codConvite.length === 6 && !convitesAmigo[codConvite])
         convitesAmigo[codConvite] = { donoId: charId, donoNome: eu.name, usados: [] };
@@ -2496,9 +2628,12 @@ servidor.on('upgrade', (req, socket) => {
       salvos[eu.id] = {
         name: eu.name, cls: eu.cls, level: eu.level,
         x: +eu.x.toFixed(2), z: +eu.z.toFixed(2), guild: eu.guild,
+        casa: (salvo && salvo.casa) || undefined,
         tokenHash: (typeof d.token === 'string' && d.token.length >= 16)
           ? hashToken(d.token) : (salvo && salvo.tokenHash) || null
       };
+      casaSincronizar(eu, ch.house);
+      eu.casa = casaPublica(eu.id, salvos[eu.id]);
       registrarStats(eu, { power: clamp(Math.floor(+ch.power) || 0, 0, 1000000) });
       salvar();
       clearTimeout(eu.helloTimer);
@@ -2507,8 +2642,10 @@ servidor.on('upgrade', (req, socket) => {
         level: eu.level, cls: eu.cls,
         auth: { level: eu.level, kills: authDe(eu).kills, bosses: authDe(eu).bosses, serverGold: authDe(eu).ouro },
         partyId: eu.partyId, guild: eu.guild, x: eu.x, z: eu.z,
-        shared: true, serverTime: Date.now(), nextEventAt: proximoEventoEm
+        shared: true, serverTime: Date.now(), nextEventAt: proximoEventoEm,
+        house: eu.casa || null, houses: listaCasas(), lots: LOTES_CASA
       });
+      enviar(socket, 'houses', { list: listaCasas(), mine: eu.casa || null, lots: LOTES_CASA });
       broadcast('chat', { from: 'Reinos', channel: 'geral', text: eu.name + ' entrou nos Reinos.' }, socket);
       enviar(socket, 'snapshot', snapshot());
       if (eu.guild) avisarGuilda(eu.guild);
@@ -2555,6 +2692,8 @@ servidor.on('upgrade', (req, socket) => {
           broadcast('event', { kind: eu.cls === 'cronomante' ? 'time_stop' : 'turret_deploy', fromId: eu.id, from: eu.name, x: +eu.x.toFixed(1), z: +eu.z.toFixed(1) });
         }
         if (d.eq != null && Number.isFinite(+d.eq)) eu.eq = clamp(Math.floor(+d.eq), -1, 4);
+        if (d.pet && typeof d.pet === 'object') petSincronizar(eu, d.pet);
+        if (d.house && typeof d.house === 'object') casaSincronizar(eu, d.house);
         if (typeof d.skin === 'string' && /^[a-z0-9_-]{1,24}$/i.test(d.skin)) eu.skin = d.skin;
         if (d.cape === null || (typeof d.cape === 'number' && isFinite(d.cape)))
           eu.cape = d.cape === null ? null : clamp(Math.round(d.cape), 0, 16777215);
@@ -2794,6 +2933,10 @@ servidor.on('upgrade', (req, socket) => {
       case 'arena_duel_accept': arenaDuelAccept(eu); break;
       case 'arena_duel_leave': arenaDuelLeave(eu); break;
       case 'house_visit': visitaCasa(eu, d); break;
+      case 'house_sync': casaSincronizar(eu, d.house || d);
+        enviar(socket, 'houses', { list: listaCasas(), mine: eu.casa || null, lots: LOTES_CASA }); break;
+      case 'houses_get': enviar(socket, 'houses', { list: listaCasas(), mine: eu.casa || null, lots: LOTES_CASA }); break;
+      case 'pet_sync': petSincronizar(eu, d.pet || d); break;
       case 'guild_emblem': emblemaGuilda(eu, d); break;
       case 'ping': enviar(socket, 'pong', {}); break;
     }
@@ -2860,6 +3003,7 @@ servidor.on('upgrade', (req, socket) => {
       salvos[eu.id] = {
         name: eu.name, cls: eu.cls, level: eu.level,
         x: +eu.x.toFixed(2), z: +eu.z.toFixed(2), guild: eu.guild,
+        casa: reg.casa || undefined,
         tokenHash: reg.tokenHash || null
       };
       salvar();
