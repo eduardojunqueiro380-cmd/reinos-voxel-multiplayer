@@ -955,7 +955,7 @@ function teleportAmigo(eu, d) {
   enviar(alvo.socket, 'chat', { from: 'Reinos', channel: 'geral', text: eu.name + ' chegou perto de você!' });
 }
 /* ---- 7: arena PvP amistosa ---- */
-const ARENA = { x: -262, z: 262 };
+const ARENA = { x: -58, z: 108 }; /* arena fisica do cliente RVL_ARENA_POS */
 function pvpConvidar(eu, d) {
   const agora = Date.now();
   if (agora - (eu.ultimoConvite || 0) < 3000) return enviar(eu.socket, 'error', { message: 'Espere 3s p/ convidar de novo.' });
@@ -975,18 +975,32 @@ function pvpAceitar(eu) {
   const hpDuelo = 1000;
   eu.pvp = { oppId: outro.id, hp: hpDuelo, volta: { x: eu.x, z: eu.z } };
   outro.pvp = { oppId: eu.id, hp: hpDuelo, volta: { x: outro.x, z: outro.z } };
-  const arenaPos = (eu.arenaFisica || outro.arenaFisica) ? { x: -46, z: 128 } : ARENA;
+  const arenaPos = ARENA; /* duelo sempre na arena fisica */
   eu.x = arenaPos.x - 4; eu.z = arenaPos.z; outro.x = arenaPos.x + 4; outro.z = arenaPos.z;
   eu.ultimoSalto = outro.ultimoSalto = Date.now();
   enviar(eu.socket, 'pvp', { kind: 'start', oppName: outro.name, x: eu.x, z: eu.z, oppX: outro.x, oppZ: outro.z, hp: hpDuelo });
   enviar(outro.socket, 'pvp', { kind: 'start', oppName: eu.name, x: outro.x, z: outro.z, oppX: eu.x, oppZ: eu.z, hp: hpDuelo });
+  pvpPulso(eu, outro);
   broadcast('chat', { from: 'Reinos', channel: 'geral', text: '⚔ Duelo amistoso: ' + eu.name + ' × ' + outro.name + '!' });
+}
+function pvpPulso(eu, outro) {
+  // a cada 500ms manda HP + posicao atual do oponente: sem isso o cliente
+  // usa a posicao do start p/ decidir se o golpe alcanca e nunca acerta
+  const tick = () => {
+    if (!eu.pvp || !outro.pvp || eu.pvp.oppId !== outro.id) return;
+    enviar(eu.socket, 'pvp', { kind: 'hp', myHp: Math.max(0, eu.pvp.hp), oppHp: Math.max(0, outro.pvp.hp), oppX: outro.x, oppZ: outro.z });
+    enviar(outro.socket, 'pvp', { kind: 'hp', myHp: Math.max(0, outro.pvp.hp), oppHp: Math.max(0, eu.pvp.hp), oppX: eu.x, oppZ: eu.z });
+    eu.pvp.pulso = setTimeout(tick, 500);
+  };
+  eu.pvp.pulso = setTimeout(tick, 500);
 }
 function pvpEncerrar(eu, vencedor) {
   const eraRanked = !!(eu.pvp && eu.pvp.ranked);
   let outro = null;
   for (const j of clientes.values()) if (eu.pvp && j.id === eu.pvp.oppId) outro = j;
   const voltaEu = eu.pvp && eu.pvp.volta, voltaOutro = outro && outro.pvp && outro.pvp.volta;
+  if (eu.pvp && eu.pvp.pulso) clearTimeout(eu.pvp.pulso);
+  if (outro && outro.pvp && outro.pvp.pulso) clearTimeout(outro.pvp.pulso);
   eu.pvp = null; if (outro) outro.pvp = null;
   if (voltaEu) { eu.x = voltaEu.x; eu.z = voltaEu.z; eu.ultimoSalto = Date.now(); }
   if (outro && voltaOutro) { outro.x = voltaOutro.x; outro.z = voltaOutro.z; outro.ultimoSalto = Date.now(); }
@@ -1860,6 +1874,7 @@ function pvpRankedQueue(eu, d) {
   enviar(melhor.socket, 'pvp_ranked', { kind: 'match', oppName: eu.name, oppRating: r.rating, rating: pvpRankDe(melhor).rating });
   enviar(eu.socket, 'pvp', { kind: 'start', oppName: melhor.name, x: eu.x, z: eu.z, oppX: melhor.x, oppZ: melhor.z, hp: hpDuelo, ranked: 1 });
   enviar(melhor.socket, 'pvp', { kind: 'start', oppName: eu.name, x: melhor.x, z: melhor.z, oppX: eu.x, oppZ: eu.z, hp: hpDuelo, ranked: 1 });
+  pvpPulso(eu, melhor);
   broadcast('chat', { from: 'Reinos', channel: 'geral',
     text: '🏆 Partida ranqueada: ' + eu.name + ' × ' + melhor.name + '!' });
 }
@@ -2251,7 +2266,7 @@ function arenaDuelInvite(eu, d) {
   alvo.arenaConvite = { de: eu.id, ate: Date.now() + INVITE_TTL_MS, weather: cleanText(d.weather, 24) };
   enviar(eu.socket, 'arena_duel', { kind: 'invited', message: 'Chamada p/ arena enviada p/ ' + alvo.name + '.' });
   enviar(alvo.socket, 'arena_duel', { kind: 'invite', from: eu.name,
-    arena: { x: -46, z: 128 }, weather: alvo.arenaConvite.weather,
+    arena: { x: ARENA.x, z: ARENA.z }, weather: alvo.arenaConvite.weather,
     message: eu.name + ' te chamou p/ duelar na arena física!' });
 }
 function arenaDuelAccept(eu) {
@@ -2261,7 +2276,7 @@ function arenaDuelAccept(eu) {
   const outro = onlinePorId(conv.de);
   eu.arenaConvite = null;
   eu.arenaFisica = true;
-  eu.x = -42; eu.z = 128; eu.ultimoSalto = Date.now();
+  eu.x = ARENA.x + 4; eu.z = ARENA.z; eu.ultimoSalto = Date.now();
   enviar(eu.socket, 'arena_duel', { kind: 'accepted', x: eu.x, z: eu.z,
     message: 'Você entrou na arena física. O duelo começa pelo aceite do PvP.' });
   if (outro) {
@@ -2311,7 +2326,7 @@ const servidor = http.createServer((req, res) => {
     if (rota === '/ranking') return res.end(JSON.stringify({ online, ranking: rankingTop(), season: seasonAtual() }));
     if (rota === '/online') return res.end(JSON.stringify({ online,
       players: jogadoresOnline().map(j => ({ name: j.name, level: j.level, cls: j.cls })) }));
-    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-22-busca-amigo-online', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
+    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-22-duelo-arena-fisica', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Reinos Voxel — servidor multiplayer online. Jogadores: ' + online);
