@@ -467,8 +467,9 @@ function listaInimigos(para) {
   /* chefao/mini NUNCA sao cortados do snapshot (marcador no mapa e
      arena sempre povoada): entram todos, comuns preenchem ate 48 */
   const chefes = cand.filter(([, e]) => e.boss || e.mini);
-  const comuns = cand.filter(([, e]) => !(e.boss || e.mini));
-  return chefes.concat(comuns.slice(0, Math.max(0, 40 - chefes.length))).map(([, e]) => ({ id: e.id, type: e.type,
+  const instancia = cand.filter(([, e]) => e.inst && !(e.boss || e.mini)); /* onda da masmorra nunca cortada */
+  const comuns = cand.filter(([, e]) => !e.inst && !(e.boss || e.mini));
+  return chefes.concat(instancia, comuns.slice(0, Math.max(0, 40 - chefes.length - instancia.length))).map(([, e]) => ({ id: e.id, type: e.type,
     x: +e.x.toFixed(2), z: +e.z.toFixed(2), vx: +(e.vx||0).toFixed(2), vz: +(e.vz||0).toFixed(2),
     angle: +e.angle.toFixed(2), hp: Math.ceil(e.hp), maxHp: e.maxHp, level: e.level, region: e.region,
     elite: e.elite ? 1 : 0, boss: e.boss ? 1 : 0, mini: e.mini ? 1 : 0, name: e.name, aggro: e.aggro ? 1 : 0 }));
@@ -510,6 +511,9 @@ function diretorSpawn(dt) {
       for (const o of js) if (Math.hypot(o.x - x, o.z - z) < 15) { pertoJogador = true; break; }
       if (pertoJogador) continue;
       if (typeof dentroEstruturaSrv === 'function' && dentroEstruturaSrv(x, z)) continue; // arena/treino/torre/POI: sem mob dentro
+      let pertoInstancia = false; /* mob aberto nao nasce na porta da dungeon/raid/torre ativa */
+      for (const o of js) if (o.instancia && Math.hypot(o.instancia.x - x, o.instancia.z - z) < 30) { pertoInstancia = true; break; }
+      if (pertoInstancia) continue;
       const region = regiaoSrv(x, z), zn = ZONAS_SRV[region];
       const dHome = Math.hypot(x - zn.cx, z - zn.cz);
       let dSecond = 1e12;
@@ -593,6 +597,8 @@ function simularMundo(dt) {
     let alvo = null, dAlvo = 1e9;
     for (const j of js) {
       if (j.hp <= 0) continue;
+      if (e.inst && j.partyId !== e.inst) continue; /* mob de instancia so ve o grupo dela */
+      if (e.inst && e.instHome && Math.hypot(j.x - e.instHome.x, j.z - e.instHome.z) > 14) continue; /* fora da arena: nao persegue pra fora */
       const d = Math.hypot(j.x - e.x, j.z - e.z);
       if (d < dAlvo) { dAlvo = d; alvo = j; }
     }
@@ -618,7 +624,8 @@ function simularMundo(dt) {
       e.chaseT += dt;
       const desistir = !alvo || alvoSeguro || dAlvo > ((e.boss || e.mini) ? 40 : SPAWN_SRV.leashDist) ||
         (conf && (!alvoNaArena || dCasa > arenaRaio(e) + 2.5)) ||
-        (!e.boss && !e.mini && dCasa > SPAWN_SRV.leashCasa) || (!e.boss && !e.mini && e.chaseT > SPAWN_SRV.persegueMax && dAlvo > 5);
+        (!e.boss && !e.mini && dCasa > SPAWN_SRV.leashCasa) || (!e.boss && !e.mini && e.chaseT > SPAWN_SRV.persegueMax && dAlvo > 5) ||
+        (e.inst && e.instHome && Math.hypot(e.x - e.instHome.x, e.z - e.instHome.z) > 12);
       if (desistir) { e.aggro = false; e.alvoId = null; e.chaseT = 0; if (e.boss || e.mini) e.hp = e.maxHp; }
     }
     e.atkCd -= dt;
@@ -655,6 +662,13 @@ function simularMundo(dt) {
           e.z = e.homeZ + (e.z - e.homeZ) / hd * rr;
         }
       }
+      if (e.inst && e.instHome) { /* parede da instancia: onda nunca sai da dungeon/raid */
+        const hd2 = Math.hypot(e.x - e.instHome.x, e.z - e.instHome.z), rr2 = e.instHome.r || 11.5;
+        if (hd2 > rr2 && hd2 > 0.01) {
+          e.x = e.instHome.x + (e.x - e.instHome.x) / hd2 * rr2;
+          e.z = e.instHome.z + (e.z - e.instHome.z) / hd2 * rr2;
+        }
+      }
       const sd = Math.hypot(e.x - SAFE.x, e.z - SAFE.z);
       if (!e.inst && sd < SAFE.r + 1.1 && sd > 0.01) { /* zona segura: nenhum mob entra, chefao incluso */
         e.x = SAFE.x + (e.x - SAFE.x) / sd * (SAFE.r + 1.1);
@@ -689,6 +703,10 @@ function separarMobs() {
     if (d >= 2.3) continue;
     const push = (2.3 - Math.max(d, 0.01)) / 2, ux = d > 0.01 ? dx / d : 1, uz = d > 0.01 ? dz / d : 0;
     a.x -= ux * push; a.z -= uz * push; b.x += ux * push; b.z += uz * push;
+  }
+  for (const e of lista) if (e.inst && e.instHome) {
+    const hd = Math.hypot(e.x - e.instHome.x, e.z - e.instHome.z), rr = e.instHome.r || 11.5;
+    if (hd > rr && hd > 0.01) { e.x = e.instHome.x + (e.x - e.instHome.x) / hd * rr; e.z = e.instHome.z + (e.z - e.instHome.z) / hd * rr; }
   }
 }
 /* dano autoritativo: cliente manda o TIPO do golpe (intencao), o
@@ -1489,9 +1507,12 @@ function dungeonOnda(partyId) {
   for (let i = 0; i < qtd; i++) {
     const a = i / qtd * Math.PI * 2;
     const type = zn.enemies[Math.floor(Math.random() * zn.enemies.length)];
-    const e = criarInimigo(type, inst.poi.x + Math.sin(a) * 13, inst.poi.z - 4 + Math.cos(a) * 9,
+    const raioOnda = 7 + (i % 3); /* 7..9 do centro: dentro do muro (12,9) do cliente */
+    const e = criarInimigo(type, inst.poi.x + Math.sin(a) * raioOnda, inst.poi.z + Math.cos(a) * raioOnda,
       { region: inst.poi.region, level: clamp(nivelOnda + inst.wave, 1, 1000), elite: inst.wave === inst.total && i === 0 });
-    e.inst = partyId; e.aggro = false; e.aggroEm = Date.now() + 2500; /* graca: nao nasce batendo */
+    e.inst = partyId; e.instHome = { x: inst.poi.x, z: inst.poi.z, r: 11.5 };
+    e.homeX = inst.poi.x; e.homeZ = inst.poi.z;
+    e.aggro = false; e.aggroEm = Date.now() + 2500; /* graca: nao nasce batendo */
     if (inst.wave === inst.total && i === 0) { e.name = 'GUARDIÃO DA MASMORRA'; e.hp = e.maxHp = Math.round(e.maxHp * (2 + membros.length)); }
   }
   for (const j of membros) enviar(j.socket, 'dungeon', { kind: 'wave', wave: inst.wave, total: inst.total });
@@ -1499,7 +1520,15 @@ function dungeonOnda(partyId) {
 function dungeonIniciar(eu, d) {
   if (!eu.partyId || !(grupos.get(eu.partyId) || new Set()).size)
     return enviar(eu.socket, 'error', { message: 'Forme um grupo primeiro (código de grupo ou convite).' });
-  if (masmorras.has(eu.partyId)) return enviar(eu.socket, 'error', { message: 'Seu grupo já está numa masmorra.' });
+  if (masmorras.has(eu.partyId)) { /* rejoin: teleporte falhou/clicou de novo -> manda todos de novo, sem erro */
+    const inst0 = masmorras.get(eu.partyId), membros0 = [...grupos.get(eu.partyId)];
+    instanciaEntrar(membros0, { kind: 'masmorra', id: inst0.poiId, x: inst0.poi.x, z: inst0.poi.z, entradaDz: 8.5 });
+    membros0.forEach(j => enviar(j.socket, 'dungeon', { kind: 'start', name: inst0.poi.name, poiId: inst0.poiId,
+      level: inst0.poi.level, total: inst0.total, wave: inst0.wave, rejoin: 1,
+      x: inst0.poi.x, z: inst0.poi.z, entrance: { x: j.x, z: j.z },
+      arena: { x: inst0.poi.x, z: inst0.poi.z, r: 12.9, name: inst0.poi.name } }));
+    return;
+  }
   const poiId = String(d.poiId || '');
   const poi = POIS_SRV[poiId];
   if (!poi) return enviar(eu.socket, 'error', { message: 'Masmorra desconhecida. Atualize o jogo e tente de novo.' });
@@ -1508,10 +1537,14 @@ function dungeonIniciar(eu, d) {
   const membros = [...grupos.get(eu.partyId)];
   const total = poi.rooms || 4;
   masmorras.set(eu.partyId, { poi, poiId, wave: 1, total, downed: {} });
-  instanciaEntrar(membros, { kind: 'masmorra', id: poiId, x: poi.x, z: poi.z, entradaDz: 10 });
+  instanciaEntrar(membros, { kind: 'masmorra', id: poiId, x: poi.x, z: poi.z, entradaDz: 8.5 });
   membros.forEach(j => {
-    enviar(j.socket, 'dungeon', { kind: 'start', name: poi.name, poiId, level: poi.level, total,
-      x: j.x, z: j.z, arena: { x: poi.x, z: poi.z, r: 16, name: poi.name } });
+    /* x/z = CENTRO da arena (cliente monta arena/confinamento em x/z);
+       posicao de entrada vai em entrance — antes z+10 deslocava a arena
+       e a onda nascia fora dela (2026-12-23, Eduardo) */
+    enviar(j.socket, 'dungeon', { kind: 'start', name: poi.name, poiId, level: poi.level, total, wave: 1,
+      x: poi.x, z: poi.z, entrance: { x: j.x, z: j.z },
+      arena: { x: poi.x, z: poi.z, r: 12.9, name: poi.name } });
   });
   dungeonOnda(eu.partyId);
   broadcast('chat', { from: 'Reinos', channel: 'geral', text: '🏰 Grupo de ' + eu.name + ' entrou em ' + poi.name + '!' }, eu.socket);
@@ -1570,10 +1603,10 @@ function torreIniciar(eu, d) {
   if (!torre) return enviar(eu.socket, 'error', { message: 'Torre desconhecida. Atualize o jogo e tente de novo.' });
   const membros = eu.partyId ? [...(grupos.get(eu.partyId) || [])].filter(j => j.id) : [eu];
   encerrarMasmorraGrupo(eu.partyId);
-  instanciaEntrar(membros, { kind: 'torre', id: torreId, x: torre.x, z: torre.z, entradaDz: 11 });
+  instanciaEntrar(membros, { kind: 'torre', id: torreId, x: torre.x, z: torre.z, entradaDz: 8.5 });
   membros.forEach(j => enviar(j.socket, 'tower', { kind: 'start', towerId: torreId, name: torre.name,
-    level: torre.level, floors: torre.floors, x: j.x, z: j.z,
-    arena: { x: torre.x, z: torre.z, r: 15, name: torre.name } }));
+    level: torre.level, floors: torre.floors, x: torre.x, z: torre.z, entrance: { x: j.x, z: j.z },
+    arena: { x: torre.x, z: torre.z, r: 12.9, name: torre.name } }));
   broadcast('chat', { from: 'Reinos', channel: 'geral', text: '🏯 Grupo de ' + eu.name + ' entrou em ' + torre.name + '!' }, eu.socket);
 }
 function dungeonReviver(eu) {
@@ -2080,27 +2113,52 @@ setInterval(() => { // limpa links vencidos e grupos vazios sem link
    nao conectar e o chat/grupo seguem normais.
    ===================================================================== */
 function vozSinalizar(eu, d) {
-  const kind = ['join', 'leave', 'offer', 'answer', 'ice'].includes(d.kind) ? d.kind : null;
+  const kind = ['join', 'leave', 'offer', 'answer', 'ice', 'ping'].includes(d.kind) ? d.kind : null;
   if (!kind) return;
   if (!eu.partyId) return enviar(eu.socket, 'error',
     { message: 'Voz é só dentro do grupo: forme um grupo antes (convite ou link).' });
   const agora = Date.now();
-  eu.vozJanela = (eu.vozJanela || []).filter(t => agora - t < 60000);
-  if (eu.vozJanela.length >= 90) return; // anti-flood de sinalizacao
-  eu.vozJanela.push(agora);
+  /* anti-flood SO p/ ICE (candidato vem em rajada e estourava o teto
+     de 90/min, derrubando join/offer da 2a tentativa = "so conectando").
+     join/leave/offer/answer nunca sao descartados por flood. */
+  if (kind === 'ice') {
+    eu.vozJanela = (eu.vozJanela || []).filter(t => agora - t < 60000);
+    if (eu.vozJanela.length >= 400) return;
+    eu.vozJanela.push(agora);
+  }
   const grupo = grupos.get(eu.partyId) || new Set();
+  if (kind === 'ping') { /* cliente confere se a sinalizacao vive e quem esta na voz */
+    enviar(eu.socket, 'voice_signal', { kind: 'pong', fromId: eu.id,
+      peers: [...grupo].filter(j => j !== eu && j.vozOn).map(j => ({ id: j.id, name: j.name, epoch: j.vozEpoch || 0 })) });
+    return;
+  }
   if (kind === 'join' || kind === 'leave') {
+    const rejoin = kind === 'join' && eu.vozOn; /* 2a vez: forca renegociar do zero */
     eu.vozOn = kind === 'join';
+    if (kind === 'join') eu.vozEpoch = (eu.vozEpoch || 0) + 1;
     const peers = [...grupo].filter(j => j !== eu && j.vozOn)
-      .map(j => ({ id: j.id, name: j.name }));
-    if (kind === 'join') enviar(eu.socket, 'voice_peers', { peers });
-    for (const j of grupo) if (j !== eu)
+      .map(j => ({ id: j.id, name: j.name, epoch: j.vozEpoch || 0 }));
+    if (kind === 'join') {
+      /* fecha peer velho/morto no cliente antes de recriar (peer-leave
+         -> voice_peers): sem isso ensurePeer devolve RTC morto e fica
+         "conectando..." pra sempre */
+      for (const p of peers) enviar(eu.socket, 'voice_signal',
+        { kind: 'peer-leave', fromId: p.id, fromName: p.name, epoch: p.epoch });
+      enviar(eu.socket, 'voice_peers', { peers, epoch: eu.vozEpoch, rejoin: rejoin ? 1 : 0 });
+    }
+    for (const j of grupo) if (j !== eu) {
+      if (rejoin) enviar(j.socket, 'voice_signal', { kind: 'peer-leave', fromId: eu.id, fromName: eu.name, epoch: eu.vozEpoch });
       enviar(j.socket, 'voice_signal', { kind: kind === 'join' ? 'peer-join' : 'peer-leave',
-        fromId: eu.id, fromName: eu.name });
+        fromId: eu.id, fromName: eu.name, epoch: eu.vozEpoch || 0 });
+    }
     return;
   }
   const alvo = [...grupo].find(j => j.id === String(d.toId || ''));
   if (!alvo || alvo === eu) return; // so dentro do grupo
+  if (!alvo.vozOn) { /* alvo saiu da voz: avisa p/ fechar o peer em vez de esperar */
+    enviar(eu.socket, 'voice_signal', { kind: 'peer-leave', fromId: alvo.id, fromName: alvo.name });
+    return;
+  }
   const msg = { kind, fromId: eu.id, fromName: eu.name };
   if (kind === 'offer' || kind === 'answer') {
     if (typeof d.sdp !== 'string' || d.sdp.length > 14000) return;
@@ -2354,6 +2412,8 @@ function raid4Iniciar(membros) {
     { region: 0, level: clamp(nivelMedio + 5, 1, 1000), elite: true, name: '👥 CHEFÃO DA RAID DE 4' });
   boss.hp = boss.maxHp = Math.round(boss.maxHp * (2 + membros.length * 1.5));
   boss.inst = lider.partyId;
+  boss.instHome = { x: ARENA_RAID.x, z: ARENA_RAID.z, r: 11.5 };
+  boss.homeX = ARENA_RAID.x; boss.homeZ = ARENA_RAID.z;
   boss.raidId = raidId;
   boss.aggro = false; boss.aggroEm = Date.now() + 3000; /* graca de entrada */
   const raid = { id: raidId, partyId: lider.partyId, membros: membros.map(j => j.id),
@@ -2361,11 +2421,12 @@ function raid4Iniciar(membros) {
     rewardId: 'premio-' + raidId, criadaEm: Date.now(), concluida: false };
   raids4.set(raidId, raid);
   encerrarMasmorraGrupo(lider.partyId);
-  instanciaEntrar(membros, { kind: 'raid', id: raidId, x: ARENA_RAID.x, z: ARENA_RAID.z, entradaDz: 10 });
+  instanciaEntrar(membros, { kind: 'raid', id: raidId, x: ARENA_RAID.x, z: ARENA_RAID.z, entradaDz: 8.5 });
   membros.forEach(j => {
     j.raid4Id = raidId;
     enviar(j.socket, 'raid4', Object.assign(raid4Estado(raid, 'start'),
-      { x: j.x, z: j.z, arena: { x: ARENA_RAID.x, z: ARENA_RAID.z, r: 16, name: ARENA_RAID.name } }));
+      { x: ARENA_RAID.x, z: ARENA_RAID.z, entrance: { x: j.x, z: j.z },
+        arena: { x: ARENA_RAID.x, z: ARENA_RAID.z, r: 12.9, name: ARENA_RAID.name } }));
   });
   broadcast('chat', { from: 'Reinos', channel: 'geral',
     text: '👥 Raid de 4 começou: ' + membros.map(j => j.name).join(', ') + '!' });
@@ -2752,7 +2813,7 @@ const servidor = http.createServer((req, res) => {
     if (rota === '/ranking') return res.end(JSON.stringify({ online, ranking: rankingTop(), season: seasonAtual() }));
     if (rota === '/online') return res.end(JSON.stringify({ online,
       players: jogadoresOnline().map(j => ({ name: j.name, level: j.level, cls: j.cls })) }));
-    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-23-instancias-spawn-fluidez', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow','fx_eventos','snapshot_20hz','interesse_95','contas_multi_sessao','usuario_normalizado','chefoes_sempre','pets_snapshot','lotes_casa','guilda_nivel_xp','guilda_brasao','guilda_cargos','titulo_snapshot','conjunto_bonus','instancia_segura','torre_grupo','spawn_espacado','sem_ataque_construcao','tick_dt_real'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
+    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-23-dungeon-centro-voz-rejoin', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow','fx_eventos','snapshot_20hz','interesse_95','contas_multi_sessao','usuario_normalizado','chefoes_sempre','pets_snapshot','lotes_casa','guilda_nivel_xp','guilda_brasao','guilda_cargos','titulo_snapshot','conjunto_bonus','instancia_segura','torre_grupo','dungeon_centro_arena','onda_confinada','dungeon_rejoin','voz_rejoin','voz_ping','spawn_espacado','sem_ataque_construcao','tick_dt_real'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Reinos Voxel — servidor multiplayer online. Jogadores: ' + online);
@@ -2872,7 +2933,11 @@ servidor.on('upgrade', (req, socket) => {
       broadcast('chat', { from: 'Reinos', channel: 'geral', text: eu.name + ' entrou nos Reinos.' }, socket);
       enviar(socket, 'snapshot', snapshot());
       if (eu.guild) { guildaMembroTocar(eu); avisarGuilda(eu.guild); }
-      if (eu.partyId) avisarGrupo(eu.partyId);
+      if (eu.partyId) { avisarGrupo(eu.partyId);
+        /* reconectou: peer de voz antigo dele nos outros esta morto */
+        for (const j of grupos.get(eu.partyId) || []) if (j !== eu)
+          enviar(j.socket, 'voice_signal', { kind: 'peer-leave', fromId: eu.id, fromName: eu.name });
+      }
       { const cart = mktCarteira(eu.id);
         if (cart.entregas.length || cart.ouro > 0) mktEnviarEstado(eu); }
       if (!eu.partyId) { // dono de link de grupo valido volta p/ o grupo do link
