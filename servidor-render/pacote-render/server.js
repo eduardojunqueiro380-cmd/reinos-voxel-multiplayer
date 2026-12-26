@@ -280,6 +280,18 @@ function petPublico(j) {
     x: +px.toFixed(2), z: +pz.toFixed(2), y: +(p.y == null ? 1.6 : p.y).toFixed(2),
     angle: +(p.angle || 0).toFixed(3) };
 }
+/* montaria declarada (input d.mounted/mount/mountArmor/y; hello ch.*):
+   cliente desenha o amigo sentado na especie certa, na altura do voo.
+   Validado/clampado; cliente antigo = a pe, y 0 (nunca invisivel). */
+function montariaSincronizar(eu, d) {
+  if (!d || typeof d !== 'object') return;
+  if (d.mounted != null) eu.mounted = !!d.mounted;
+  if (typeof d.mount === 'string' && /^[a-z0-9_-]{0,24}$/i.test(d.mount)) eu.mount = d.mount;
+  else if (d.mount === '') eu.mount = '';
+  if (d.mountArmor != null && isFinite(+d.mountArmor)) eu.mountArmor = clamp(Math.round(+d.mountArmor), 0, 4);
+  if (d.y != null && isFinite(+d.y)) eu.y = clamp(+d.y, 0, 12);
+  if (!eu.mounted) eu.mount = '';
+}
 function snapshot(para) {
   const players = [];
   for (const j of clientes.values()) {
@@ -294,6 +306,9 @@ function snapshot(para) {
       skin: j.skin || 'padrao', cape: (j.cape == null ? null : j.cape), armorCol: (j.armorCol == null ? null : j.armorCol),
       attack: !!j.flags.attack, block: !!j.flags.block, skill: !!j.flags.skill, eq: (typeof j.eq === 'number' ? j.eq : -1),
       ult: !!j.flags.ult, dash: !!j.flags.dash, jump: !!j.flags.jump, emote: !!j.flags.emote,
+      mounted: !!j.mounted, mount: j.mounted ? (j.mount || 'padrao') : '',
+      mountArmor: clamp(Math.round(j.mountArmor) || 0, 0, 4),
+      y: +(clamp(+j.y || 0, 0, 12)).toFixed(2),
       pet: petPublico(j),
       house: j.casa ? { lot: j.casa.lot, x: j.casa.x, z: j.casa.z, level: j.casa.level } : null
     });
@@ -2813,7 +2828,7 @@ const servidor = http.createServer((req, res) => {
     if (rota === '/ranking') return res.end(JSON.stringify({ online, ranking: rankingTop(), season: seasonAtual() }));
     if (rota === '/online') return res.end(JSON.stringify({ online,
       players: jogadoresOnline().map(j => ({ name: j.name, level: j.level, cls: j.cls })) }));
-    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-23-dungeon-centro-voz-rejoin', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow','fx_eventos','snapshot_20hz','interesse_95','contas_multi_sessao','usuario_normalizado','chefoes_sempre','pets_snapshot','lotes_casa','guilda_nivel_xp','guilda_brasao','guilda_cargos','titulo_snapshot','conjunto_bonus','instancia_segura','torre_grupo','dungeon_centro_arena','onda_confinada','dungeon_rejoin','voz_rejoin','voz_ping','spawn_espacado','sem_ataque_construcao','tick_dt_real'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
+    return res.end(JSON.stringify({ ok: true, online, version: '2026-12-25-montaria-snapshot', features: ['raid4','pvp_ranked','account_recovery','offline_sync','mail','guild_chest','trade','spectator','house_visit','arena_duel','presence','skin_snapshot','market_averages','boss_confinement','mini_bosses','pois32','towers8','classes10','cronomante','engenheiro','key_boss_only','xp_grind','gold_slow','fx_eventos','snapshot_20hz','interesse_95','contas_multi_sessao','usuario_normalizado','chefoes_sempre','pets_snapshot','lotes_casa','guilda_nivel_xp','guilda_brasao','guilda_cargos','titulo_snapshot','conjunto_bonus','instancia_segura','torre_grupo','dungeon_centro_arena','onda_confinada','dungeon_rejoin','voz_rejoin','voz_ping','spawn_espacado','sem_ataque_construcao','tick_dt_real','montaria_snapshot'], nextEventAt: proximoEventoEm, weeklyBossAt: proximoSabado19() }));
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
   res.end('Reinos Voxel — servidor multiplayer online. Jogadores: ' + online);
@@ -2835,6 +2850,7 @@ servidor.on('upgrade', (req, socket) => {
   const eu = {
     socket, ip, id: null, accountId: null, name: 'Herói', cls: 'guerreiro', level: 1,
     x: SPAWN.x, z: SPAWN.z, angle: Math.PI, hp: 100, maxHp: 100,
+    mounted: false, mount: '', mountArmor: 0, y: 0,
     mx: 0, mz: 0, flags: {}, partyId: null, guild: null,
     convite: null, ultimoInput: 0, ultimoChat: 0, ultimoConvite: 0, ultimoSalto: 0,
     ultimoTexto: '', repeticoes: 0, ultimoVisto: Date.now(), msgsJanela: 0, janelaInicio: Date.now(),
@@ -2894,6 +2910,7 @@ servidor.on('upgrade', (req, socket) => {
       eu.armorCol = (typeof ch.armorCol === 'number' && isFinite(ch.armorCol)) ? clamp(Math.round(ch.armorCol), 0, 16777215) : null;
       eu.title = tituloValido(ch.title) || tituloValido(salvo && salvo.title);
       petSincronizar(eu, ch.pet, ch);
+      montariaSincronizar(eu, ch);
       const codConvite = String(d.inviteCode || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
       if (codConvite.length === 6 && !convitesAmigo[codConvite])
         convitesAmigo[codConvite] = { donoId: charId, donoNome: eu.name, usados: [] };
@@ -2984,6 +3001,7 @@ servidor.on('upgrade', (req, socket) => {
         if (Array.isArray(d.equip)) { const sig = JSON.stringify(d.equip).slice(0, 4000);
           if (sig !== eu.equipSig) { eu.equipSig = sig; authEquipamento(eu, { equip: d.equip, forca: d.forca }); } }
         if (d.pet && typeof d.pet === 'object') petSincronizar(eu, d.pet);
+        montariaSincronizar(eu, d);
         if (d.house && typeof d.house === 'object') casaSincronizar(eu, d.house);
         if (typeof d.skin === 'string' && /^[a-z0-9_-]{1,24}$/i.test(d.skin)) eu.skin = d.skin;
         if (d.cape === null || (typeof d.cape === 'number' && isFinite(d.cape)))
