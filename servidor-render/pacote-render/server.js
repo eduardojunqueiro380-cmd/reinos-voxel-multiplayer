@@ -36,7 +36,9 @@ const path = require('path');
 
 const PORT = process.env.PORT || 8080;
 const SAVE_FILE = process.env.JOGADORES_FILE || path.join(__dirname, 'jogadores.json');
-const TICK_MS = 50;                // 20 snapshots/segundo (menos delay; payload enxuto por raio)
+const TICK_MS = 50;                // simulacao 20x/s (combate/mobs responsivos)
+const SNAPSHOT_EVERY = 2;          // ECONOMIA BANDA 2026-12-27: snapshot 10x/s (Render free 5GB)
+const ROSTER_FULL_MS = 10000;      // campos fixos: join/mudanca + reenvio raro de seguranca
 const WORLD = 378;                 // limite do mapa (±378, igual ao cliente BOUND=380)
 const MAX_FRAME = 262144; /* save na nuvem cabe numa mensagem */           // mesmo teto do cliente (NET_MAX_MSG)
 const CLASS_SPEED = { guerreiro: 6.3, patrulheiro: 7.0, ronin: 7.5, mago: 6.6, necromante: 6.5, arcano: 7.1, druida: 6.9, marionetes: 7.1, paladino: 6.9, cronomante: 7.1, engenheiro: 6.9, pirata: 7.1, berserker: 6.5, xama: 6.7, duelista: 7.9 };
@@ -292,28 +294,65 @@ function montariaSincronizar(eu, d) {
   if (d.y != null && isFinite(+d.y)) eu.y = clamp(+d.y, 0, 12);
   if (!eu.mounted) eu.mount = '';
 }
+/* ECONOMIA DE BANDA (2026-12-27, aprovado Eduardo): snapshot frequente
+   10x/s so com campos dinamicos (posicao/velocidade/hp/flags/montaria/pet-pos).
+   Campos fixos (nome/classe/guilda/titulo/skin/capa/casa/pet-forma e, nos
+   mobs, tipo/nome/nivel/regiao/maxHp) vao so quando o destinatario ainda
+   nao conhece a entidade, quando mudam, ou a cada 10s (seguranca).
+   Cliente mescla com o cache (roster) — visual identico, bytes bem menores. */
 function snapshot(para) {
+  const agora = Date.now();
+  const full = !para || !para.rosterOk || !para._rosterAt || (agora - para._rosterAt >= ROSTER_FULL_MS); /* cliente antigo sem roster: sempre completo (so 10/s) */
+  if (para && full) para._rosterAt = agora;
+  if (para && !para._rosterP) { para._rosterP = new Map(); para._rosterE = new Map(); }
   const players = [];
   for (const j of clientes.values()) {
     if (!j.id) continue;
-    players.push({
-      id: j.id, name: j.name, cls: j.cls, guild: j.guild || '', title: j.title || '',
+    const pet = petPublico(j);
+    const fixo = {
+      name: j.name, cls: j.cls, guild: j.guild || '', title: j.title || '',
       guildLevel: j.guild ? guildaExtra(j.guild).level : 0,
       guildEmblem: j.guild ? guildaExtra(j.guild).emblema : null,
       setInfo: j.setInfo || null,
-      x: +j.x.toFixed(2), z: +j.z.toFixed(2), vx: +(j.vx||0).toFixed(2), vz: +(j.vz||0).toFixed(2), angle: +j.angle.toFixed(3),
-      level: j.level, hp: j.hp, maxHp: j.maxHp, status: j.status || 'online',
+      level: j.level, maxHp: j.maxHp,
       skin: j.skin || 'padrao', cape: (j.cape == null ? null : j.cape), armorCol: (j.armorCol == null ? null : j.armorCol),
+      petFixo: { form: pet.form, level: pet.level, color: pet.color, kind: pet.kind, name: pet.name },
+      house: j.casa ? { lot: j.casa.lot, x: j.casa.x, z: j.casa.z, level: j.casa.level } : null
+    };
+    const sig = JSON.stringify(fixo);
+    const mandaFixo = full || !para || para._rosterP.get(j.id) !== sig;
+    if (para && mandaFixo) para._rosterP.set(j.id, sig);
+    const dyn = {
+      id: j.id,
+      x: +j.x.toFixed(2), z: +j.z.toFixed(2), vx: +(j.vx||0).toFixed(2), vz: +(j.vz||0).toFixed(2), angle: +j.angle.toFixed(3),
+      hp: j.hp, status: j.status || 'online',
       attack: !!j.flags.attack, block: !!j.flags.block, skill: !!j.flags.skill, eq: (typeof j.eq === 'number' ? j.eq : -1),
       ult: !!j.flags.ult, dash: !!j.flags.dash, jump: !!j.flags.jump, emote: !!j.flags.emote,
       mounted: !!j.mounted, mount: j.mounted ? (j.mount || 'padrao') : '',
       mountArmor: clamp(Math.round(j.mountArmor) || 0, 0, 4),
       y: +(clamp(+j.y || 0, 0, 12)).toFixed(2),
-      pet: petPublico(j),
-      house: j.casa ? { lot: j.casa.lot, x: j.casa.x, z: j.casa.z, level: j.casa.level } : null
-    });
+      pet: { x: pet.x, z: pet.z, y: pet.y, angle: pet.angle }
+    };
+    players.push(mandaFixo ? Object.assign(dyn, fixo, { pet: Object.assign({}, fixo.petFixo, dyn.pet) }) : dyn);
+    if (mandaFixo) delete players[players.length - 1].petFixo;
   }
-  return { players, enemies: listaInimigos(para), nextEventAt: proximoEventoEm, eventName: eventoAtual ? eventoAtual.nome : null };
+  const enemies = listaInimigos(para).map((e) => {
+    const fixo = { type: e.type, maxHp: e.maxHp, level: e.level, region: e.region,
+      elite: e.elite, boss: e.boss, mini: e.mini, name: e.name };
+    const sig = JSON.stringify(fixo);
+    const mandaFixo = full || !para || para._rosterE.get(e.id) !== sig;
+    if (para && mandaFixo) para._rosterE.set(e.id, sig);
+    const dyn = { id: e.id, x: e.x, z: e.z, vx: e.vx, vz: e.vz, angle: e.angle, hp: e.hp, aggro: e.aggro };
+    return mandaFixo ? Object.assign(dyn, fixo) : dyn;
+  });
+  const out = { players, enemies };
+  const evSig = proximoEventoEm + '|' + (eventoAtual ? eventoAtual.nome : '');
+  if (full || !para || para._evSig !== evSig) {
+    out.nextEventAt = proximoEventoEm;
+    out.eventName = eventoAtual ? eventoAtual.nome : null;
+    if (para) para._evSig = evSig;
+  }
+  return out;
 }
 function estadoGrupo(partyId) {
   const membros = [...(grupos.get(partyId) || [])].map(j => ({ id: j.id, name: j.name, level: j.level, cls: j.cls, hp: j.hp, maxHp: j.maxHp }));
@@ -2887,6 +2926,7 @@ servidor.on('upgrade', (req, socket) => {
       }
       const ch = (d.character && typeof d.character === 'object') ? d.character : {};
       eu.id = charId;
+      eu.rosterOk = d.roster === 1; /* cliente novo mescla campos fixos em cache */
       eu.accountId = cleanId(d.accountId);
       const nomePedido = cleanName(d.name) || cleanName(ch.name) || 'Herói';
       eu.name = nomeUnico(nomePedido, charId);
@@ -3354,7 +3394,7 @@ servidor.on('upgrade', (req, socket) => {
   socket.on('error', sair);
 });
 
-let ultimoTick = Date.now();
+let ultimoTick = Date.now(), tickSeq = 0;
 setInterval(() => {
   let online = 0;
   const agora = Date.now();
@@ -3364,7 +3404,7 @@ setInterval(() => {
     if (agora - j.ultimoVisto > IDLE_TIMEOUT_MS) { try { s.end(); } catch {} }
   }
   simularMundo(dtReal); /* dt real: atraso nao vira camera lenta/lag */
-  if (online) for (const [s, j] of clientes) if (j.id) enviar(s, 'snapshot', snapshot(j));
+  if (online && (++tickSeq % SNAPSHOT_EVERY === 0)) for (const [s, j] of clientes) if (j.id) enviar(s, 'snapshot', snapshot(j)); /* 10 snapshots/s */
 }, TICK_MS);
 setInterval(() => { for (const pid of grupos.keys()) avisarGrupo(pid); }, 2000); // HP do grupo vivo
 setInterval(() => { // heartbeat: ping WS a cada 25s; navegador responde pong sozinho
